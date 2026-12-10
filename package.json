@@ -1,0 +1,59 @@
+{
+  "name": "paseo-git-panel",
+  "private": true,
+  "version": "0.1.0",
+  "description": "VS Code-style multi-repo Git, syntax-highlighted Diff & code viewer plugin for Paseo",
+  "author": "xiaodadaxiao",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xiaodadaxiao/paseo-git-panel.git"
+  },
+  "homepage": "https://github.com/xiaodadaxiao/paseo-git-panel#readme",
+  "bugs": {
+    "url": "https://github.com/xiaodadaxiao/paseo-git-panel/issues"
+  },
+  "keywords": [
+    "paseo",
+    "paseo-plugin",
+    "git",
+    "diff",
+    "shiki",
+    "code-review"
+  ],
+  "type": "module",
+  "files": [
+    "LICENSE",
+    "paseo-plugin.json",
+    "OVERVIEW.md",
+    "OVERVIEW.*.md",
+    "assets/",
+    "index.client.ts",
+    "index.client.tsx",
+    "index.server.ts",
+    "index.server.tsx",
+    "client/",
+    "server/",
+    "shared/"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test test/*.test.ts"
+  },
+  "dependencies": {
+    "shiki": "3.22.0",
+    "strip-json-comments": "^5.0.3",
+    "vscode-diff": "^3.0.1"
+  },
+  "devDependencies": {
+    "@getpaseo/plugin": "0.20.3",
+    "@tanstack/react-query": "^5.90.11",
+    "@types/node": "^22.10.0",
+    "@types/react": "~19.2.0",
+    "react": "19.1.0",
+    "react-native": "0.81.5",
+    "tsx": "^4.19.2",
+    "typescript": "^5.9.3",
+    "zod": "^4.4.3"
+  }
+}

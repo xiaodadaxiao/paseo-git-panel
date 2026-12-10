@@ -1,0 +1,18 @@
+{
+  "id": "git-panel",
+  "name": "Git Panel",
+  "description": "VS Code-style multi-repository Git panel with syntax-highlighted Diff and code previews, Material file icons, configurable themes and fonts, AI review annotations, and VS Code jump",
+  "translations": {
+    "zh-CN": {
+      "name": "Git 面板",
+      "description": "对齐 VS Code 的多仓库 Git 面板，内置语法高亮 Diff 与代码预览、Material 文件图标、可配置主题与字体、AI 行内审阅批注及 VS Code 精准跳转"
+    }
+  },
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.20.3"
+  },
+  "build": [
+    ["npm", "ci", "--omit=dev", "--ignore-scripts"]
+  ]
+}
