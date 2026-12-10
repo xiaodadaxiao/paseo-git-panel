@@ -4,6 +4,8 @@ English | [简体中文](./README.zh-CN.md)
 
 A VS Code-style **multi-repository Git, syntax-highlighted Diff, and code viewer plugin** for [Paseo](https://paseo.sh/) (`>= 0.20.3`).
 
+![Git Panel overview with split syntax-highlighted diff and multi-repository Source Control](./assets/screenshot-overview.jpg)
+
 ## Features
 
 - **VS Code-Style Multi-Repo Source Control**: Auto-detects single and nested Git repositories, displays a clean flat file list with muted relative paths, 130+ curated Material Icon Theme icons, hover-to-reveal actions, and full Git operations (stage, unstage, discard, commit, amend, fetch/pull/push/sync).

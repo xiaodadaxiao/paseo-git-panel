@@ -1,7 +1,7 @@
 {
   "name": "paseo-git-panel",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "VS Code-style multi-repo Git, syntax-highlighted Diff & code viewer plugin for Paseo",
   "author": "xiaodadaxiao",
   "license": "MIT",

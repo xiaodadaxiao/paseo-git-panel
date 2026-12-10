@@ -4,6 +4,8 @@
 
 一款面向 [Paseo](https://paseo.sh/)（`>= 0.20.3`）的 **VS Code 风格多仓库 Git、语法高亮 Diff 与代码预览插件**。
 
+![Git 面板总览：左右分栏语法高亮 Diff 与多仓库源代码管理](./assets/screenshot-overview.jpg)
+
 ## 功能简介
 
 - **VS Code 风格多仓库源代码管理**：自动识别单仓与多子 Git 仓库；平铺列表展示文件名与淡色相对目录、130+ 精选 Material 彩色文件图标、悬停显示操作按钮，完整支持暂存、取消暂存、安全放弃更改、提交/Amend 及远程同步。
