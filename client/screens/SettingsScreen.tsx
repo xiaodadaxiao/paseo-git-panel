@@ -7,6 +7,7 @@ import {
   type SettingsInputHandle,
   SettingsSection,
   SettingsSelect,
+  SettingsSwitch,
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -20,11 +21,20 @@ import {
 import { resolveFontFamilyValue } from "../hooks/useAppearanceConfig";
 import { messages } from "../i18n";
 import { buildCodeTextStyle, buildDiffPalette, getSyntaxPreviewColors } from "../theme";
+import type { ApplyAllWorkspacesSummary, AutoLayoutPreferences } from "../workspaceAutoLayout";
+
+/**
+ * Git 面板设置页入参
+ */
+export interface SettingsScreenProps extends PluginSurfaceProps {
+  /** 立即将当前工作区布局偏好应用到全部活跃工作区的回调 */
+  onApplyLayoutNow?: (prefs: AutoLayoutPreferences) => Promise<ApplyAllWorkspacesSummary>;
+}
 
 /**
  * Git 面板插件设置页（位于 Paseo Settings -> Plugins -> Git Panel）
  */
-export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
+export function SettingsScreen({ theme, layout, onApplyLayoutNow }: SettingsScreenProps) {
   const settings = useSettings(appearanceSettings);
   const toast = useToast();
   const { t } = useTranslation(messages);
@@ -103,6 +113,7 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
 
   const [codeFontDraft, setCodeFontDraft] = useState("");
   const [uiFontDraft, setUiFontDraft] = useState("");
+  const [applyingLayout, setApplyingLayout] = useState(false);
   const syncedRevisionRef = useRef<string | null>(null);
 
   // 首次就绪或外部重载/重置配置时同步输入框文本
@@ -217,11 +228,101 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const hasFontNameDirty =
     codeFontDraft.trim() !== settings.values.codeFontFamily.trim() ||
     uiFontDraft.trim() !== settings.values.uiFontFamily.trim();
+  const hasAnyLayoutSwitchOn =
+    settings.values.autoOpenInExplorer || settings.values.autoCloseNativeChanges;
+
+  const handleApplyLayoutNow = async () => {
+    if (!onApplyLayoutNow || !hasAnyLayoutSwitchOn || applyingLayout) return;
+    setApplyingLayout(true);
+    try {
+      const summary = await onApplyLayoutNow({
+        autoOpenInExplorer: settings.values.autoOpenInExplorer,
+        autoCloseNativeChanges: settings.values.autoCloseNativeChanges,
+      });
+      if (summary.cancelled) {
+        return;
+      }
+      if (summary.skippedCount > 0) {
+        if (summary.openedCount === 0 && summary.closedCount === 0) {
+          toast.show(
+            t("settings.applyLayoutPendingOnlyToast", {
+              pending: summary.skippedCount,
+              total: summary.total,
+            }),
+            { variant: "info" },
+          );
+        } else {
+          toast.show(
+            t("settings.applyLayoutPartialToast", {
+              opened: summary.openedCount,
+              closed: summary.closedCount,
+              pending: summary.skippedCount,
+            }),
+            { variant: "warning" },
+          );
+        }
+      } else if (summary.openedCount === 0 && summary.closedCount === 0) {
+        toast.show(t("settings.applyLayoutNoopToast", { total: summary.total }), {
+          variant: "info",
+        });
+      } else {
+        toast.show(
+          t("settings.applyLayoutDoneToast", {
+            opened: summary.openedCount,
+            closed: summary.closedCount,
+          }),
+          { variant: "success" },
+        );
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : t("common.unknownError");
+      toast.error(t("settings.applyLayoutFailedToast", { error: message }));
+    } finally {
+      setApplyingLayout(false);
+    }
+  };
 
   const c = theme.colors;
 
   return (
     <View>
+      {/* 工作区布局与默认展示设置 */}
+      <SettingsSection title={t("settings.sectionWorkspaceLayout")}>
+        <SettingsCard>
+          <SettingsSwitch
+            label={t("settings.autoOpenExplorerLabel")}
+            hint={t("settings.autoOpenExplorerHint")}
+            value={settings.values.autoOpenInExplorer}
+            disabled={settings.saving}
+            onValueChange={(value) => void savePatch({ autoOpenInExplorer: value })}
+          />
+          <SettingsSwitch
+            label={t("settings.autoCloseChangesLabel")}
+            hint={t("settings.autoCloseChangesHint")}
+            value={settings.values.autoCloseNativeChanges}
+            disabled={settings.saving}
+            onValueChange={(value) => void savePatch({ autoCloseNativeChanges: value })}
+          />
+          {onApplyLayoutNow ? (
+            <SettingsAction
+              label={t("settings.applyLayoutNowLabel")}
+              hint={
+                hasAnyLayoutSwitchOn
+                  ? t("settings.applyLayoutNowHint")
+                  : t("settings.applyLayoutNowDisabledHint")
+              }
+              actionLabel={
+                applyingLayout
+                  ? t("settings.applyingLayoutBtn")
+                  : t("settings.applyLayoutNowBtn")
+              }
+              disabled={settings.saving || applyingLayout || !hasAnyLayoutSwitchOn}
+              onPress={() => void handleApplyLayoutNow()}
+            />
+          ) : null}
+        </SettingsCard>
+      </SettingsSection>
+
       {/* 主题与配色设置 */}
       <SettingsSection title={t("settings.sectionThemeAndOpen")}>
         <SettingsCard>

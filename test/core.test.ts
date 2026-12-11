@@ -35,6 +35,15 @@ import {
   setCachedFileDraft,
   stashPromotedState,
 } from "../client/tabPreview";
+import {
+  applyAutoLayoutToWorkspace,
+  createHybridAutoLayoutStorage,
+  createWorkspaceAutoLayoutController,
+  mergeProcessedStateDelta,
+  type AutoLayoutStorage,
+  type PersistedProcessedState,
+} from "../client/workspaceAutoLayout";
+import { appearanceSettingsSchema } from "../shared/settings";
 import { handleDiffLoad } from "../server/diff/compute";
 import { hasAmbiguousGotoColon } from "../server/editor/vscode";
 import {
@@ -951,6 +960,734 @@ describe("shared/fileIcons", () => {
       assert.equal(runtime.t(messages, "sc.title"), "Source Control");
     } finally {
       runtime.dispose();
+    }
+  });
+});
+
+describe("client/workspaceAutoLayout 工作区自动布局", () => {
+  /** 构造可模拟主窗格、异步 closeTab、默认未物化快照、移动与展开行为的 PluginWorkspaceLayout */
+  function createMockLayout(initial: {
+    explorerVisible: boolean;
+    explorerActiveTabId?: string | null;
+    tabs: Array<{ id: string; panelId: string; paneId?: string | null }>;
+    expandOnOpen?: boolean;
+    /** 模拟 Paseo 尚未物化真实布局的默认快照（close 为空操作，直到 open 或显式 materialize） */
+    untouched?: boolean;
+    /** 模拟 Paseo 0.20.3 真实异步 closeTab（微任务后移除标签并触发 layout.subscribe） */
+    asyncClose?: boolean;
+    /** 本安装解析裸 source-control 时使用的限定前缀（默认 git-panel） */
+    ownPluginId?: string;
+  }) {
+    const calls: string[] = [];
+    const ownPluginId = initial.ownPluginId ?? "git-panel";
+    let explorerVisible = initial.explorerVisible;
+    let explorerActiveTabId = initial.explorerActiveTabId ?? null;
+    let materialized = !initial.untouched;
+    let nextTabSeq = initial.tabs.length;
+    const tabs = initial.tabs.map((t) => ({
+      id: t.id,
+      paneId: t.paneId === undefined ? "explorer-1" : t.paneId,
+      panelId: t.panelId,
+      params: {},
+      locations: ["explorer", "workspace"] as const,
+      title: t.panelId,
+      modified: false,
+    }));
+    const listeners = new Set<() => void>();
+
+    const emitChange = () => {
+      for (const fn of Array.from(listeners)) {
+        fn();
+      }
+    };
+
+    const layout = {
+      workspaceId: "ws-1",
+      open(target: { panelId: string }, options?: { placement?: { type: string }; intent?: string }) {
+        calls.push(
+          `open:${target.panelId}:${options?.placement?.type ?? "default"}:${options?.intent ?? "reveal"}`,
+        );
+        materialized = true;
+        const qualifiedPanelId = target.panelId.includes("/")
+          ? target.panelId
+          : `${ownPluginId}/${target.panelId}`;
+        const existing = tabs.find(
+          (t) => t.panelId === qualifiedPanelId || t.panelId === target.panelId,
+        );
+        const tabId = existing ? existing.id : `tab-${++nextTabSeq}`;
+        const targetPaneId =
+          options?.placement?.type === "explorer" ? "explorer-1" : "main-1";
+        if (!existing) {
+          tabs.push({
+            id: tabId,
+            paneId: targetPaneId,
+            panelId: qualifiedPanelId,
+            params: {},
+            locations: ["explorer", "workspace"] as const,
+            title: qualifiedPanelId,
+            modified: false,
+          });
+        }
+        const actualPaneId = existing ? existing.paneId : targetPaneId;
+        if (options?.intent !== "background" && actualPaneId === "explorer-1") {
+          explorerActiveTabId = tabId;
+        }
+        if (initial.expandOnOpen && targetPaneId === "explorer-1") {
+          explorerVisible = true;
+        }
+        return { tabId, paneId: actualPaneId };
+      },
+      focus() {},
+      close(tabId: string) {
+        calls.push(`close:${tabId}`);
+        // 复现 Paseo 0.20.3：未物化的默认快照下 closeTab 为静默空操作
+        if (!materialized) return;
+        const doRemove = () => {
+          const idx = tabs.findIndex((t) => t.id === tabId);
+          if (idx >= 0) {
+            tabs.splice(idx, 1);
+            emitChange();
+          }
+        };
+        if (initial.asyncClose) {
+          queueMicrotask(doRemove);
+        } else {
+          doRemove();
+        }
+      },
+      move(tabId: string, placement: { type: string }) {
+        calls.push(`move:${tabId}:${placement.type}`);
+        materialized = true;
+        const tab = tabs.find((t) => t.id === tabId);
+        if (tab) {
+          tab.paneId = placement.type === "explorer" ? "explorer-1" : "main-1";
+        }
+        return { tabId, paneId: tab?.paneId ?? null };
+      },
+      closePane() {},
+      explorer: {
+        show() {
+          calls.push("explorer.show");
+          explorerVisible = true;
+        },
+        hide() {
+          calls.push("explorer.hide");
+          explorerVisible = false;
+        },
+        toggle() {
+          explorerVisible = !explorerVisible;
+        },
+      },
+      get() {
+        const mainTabs = tabs.filter((t) => t.paneId === "main-1");
+        const explorerTabs = tabs.filter((t) => t.paneId === "explorer-1");
+        const panes: Array<{
+          id: string;
+          kind: "main" | "explorer";
+          tabIds: string[];
+          activeTabId: string | null;
+        }> = [];
+        if (mainTabs.length > 0) {
+          panes.push({
+            id: "main-1",
+            kind: "main",
+            tabIds: mainTabs.map((t) => t.id),
+            activeTabId: mainTabs[0].id,
+          });
+        }
+        if (explorerVisible) {
+          panes.push({
+            id: "explorer-1",
+            kind: "explorer",
+            tabIds: explorerTabs.map((t) => t.id),
+            activeTabId: explorerActiveTabId,
+          });
+        }
+        return {
+          panes,
+          tabs: [...tabs],
+          focusedPaneId: mainTabs.length > 0 ? "main-1" : null,
+          focusedTabId: mainTabs.length > 0 ? mainTabs[0].id : null,
+          explorer: { visible: explorerVisible },
+        };
+      },
+      subscribe(listener: () => void) {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      },
+    };
+
+    return {
+      layout: layout as unknown as Parameters<typeof applyAutoLayoutToWorkspace>[0],
+      calls,
+      isExplorerVisible: () => explorerVisible,
+      getPanelIds: () => tabs.map((t) => t.panelId),
+      getExplorerPanelIds: () => tabs.filter((t) => t.paneId === "explorer-1").map((t) => t.panelId),
+      materializeAndEmit: () => {
+        materialized = true;
+        emitChange();
+      },
+      emitChange,
+      listenerCount: () => listeners.size,
+    };
+  }
+
+  /** 构造内存态增量持久化存储替身 */
+  function createMemoryStorage() {
+    const map = new Map<string, PersistedProcessedState>();
+    const storage: AutoLayoutStorage = {
+      load: (scopeId) => map.get(scopeId) ?? null,
+      applyDelta: (scopeId, delta) => {
+        map.set(scopeId, mergeProcessedStateDelta(map.get(scopeId), delta));
+      },
+    };
+    return { map, storage };
+  }
+
+  it("自动布局开关在设置 Schema 中应默认关闭", () => {
+    const parsed = appearanceSettingsSchema.parse({});
+    assert.equal(parsed.autoOpenInExplorer, false);
+    assert.equal(parsed.autoCloseNativeChanges, false);
+  });
+
+  it("Explorer 可见且停留在原生更改面板时应先打开 Git 面板并异步结算关闭 paseo/changes（不重复发 close）", async () => {
+    const mock = createMockLayout({
+      explorerVisible: true,
+      explorerActiveTabId: "tab-changes",
+      asyncClose: true,
+      tabs: [
+        { id: "tab-changes", panelId: "paseo/changes" },
+        { id: "tab-files", panelId: "paseo/files" },
+      ],
+    });
+
+    let learnedId: string | null = null;
+    const res = await applyAutoLayoutToWorkspace(mock.layout, {
+      needOpen: true,
+      needCloseChanges: true,
+      knownSourceControlPanelId: null,
+      onLearnSourceControlPanelId: (id) => {
+        learnedId = id;
+      },
+    });
+
+    assert.deepEqual(res, {
+      workspaceReady: true,
+      openedCompleted: true,
+      closedChangesCompleted: true,
+      openedGitPanel: true,
+      closedNativeChanges: true,
+    });
+    assert.equal(learnedId, "git-panel/source-control");
+    assert.equal(mock.isExplorerVisible(), true);
+    assert.deepEqual(mock.getExplorerPanelIds(), ["paseo/files", "git-panel/source-control"]);
+    assert.equal(mock.calls.filter((c) => c === "close:tab-changes").length, 1);
+    assert.ok(
+      mock.calls.indexOf("open:source-control:explorer:background") <
+        mock.calls.indexOf("close:tab-changes"),
+    );
+  });
+
+  it("Explorer 原本隐藏时绝不默认展开（即使宿主 open 触发了展开且 close 为异步）", async () => {
+    const mock = createMockLayout({
+      explorerVisible: false,
+      expandOnOpen: true,
+      asyncClose: true,
+      tabs: [
+        { id: "tab-agent", panelId: "paseo/agent", paneId: "main-1" },
+        { id: "tab-changes", panelId: "paseo/changes" },
+        { id: "tab-files", panelId: "paseo/files" },
+      ],
+    });
+
+    const res = await applyAutoLayoutToWorkspace(mock.layout, {
+      needOpen: true,
+      needCloseChanges: true,
+      knownSourceControlPanelId: "git-panel/source-control",
+    });
+
+    assert.deepEqual(res, {
+      workspaceReady: true,
+      openedCompleted: true,
+      closedChangesCompleted: true,
+      openedGitPanel: true,
+      closedNativeChanges: true,
+    });
+    assert.equal(mock.isExplorerVisible(), false);
+    assert.ok(mock.getExplorerPanelIds().includes("git-panel/source-control"));
+    assert.ok(!mock.getPanelIds().includes("paseo/changes"));
+  });
+
+  it("Git 面板已开在主窗格时应迁入 Explorer，且其他插件的 */source-control 不应误判为已满足", async () => {
+    const mainPaneMock = createMockLayout({
+      explorerVisible: false,
+      tabs: [
+        { id: "tab-git-main", panelId: "git-panel/source-control", paneId: "main-1" },
+        { id: "tab-changes", panelId: "paseo/changes", paneId: "explorer-1" },
+      ],
+    });
+    const resMain = await applyAutoLayoutToWorkspace(mainPaneMock.layout, {
+      needOpen: true,
+      needCloseChanges: false,
+      knownSourceControlPanelId: null,
+    });
+    assert.equal(resMain.openedCompleted, true);
+    assert.equal(resMain.openedGitPanel, true);
+    assert.ok(mainPaneMock.calls.includes("move:tab-git-main:explorer"));
+    assert.ok(mainPaneMock.getExplorerPanelIds().includes("git-panel/source-control"));
+    assert.equal(mainPaneMock.isExplorerVisible(), false);
+
+    const otherPluginMock = createMockLayout({
+      explorerVisible: true,
+      tabs: [{ id: "tab-other", panelId: "other-plugin/source-control", paneId: "explorer-1" }],
+    });
+    const resOther = await applyAutoLayoutToWorkspace(otherPluginMock.layout, {
+      needOpen: true,
+      needCloseChanges: false,
+      knownSourceControlPanelId: null,
+    });
+    assert.equal(resOther.openedCompleted, true);
+    assert.equal(resOther.openedGitPanel, true);
+    assert.ok(otherPluginMock.getExplorerPanelIds().includes("git-panel/source-control"));
+  });
+
+  it("仅开启关闭原生更改且命中未物化默认快照时不应误标完成，应在物化后自动异步关闭", async () => {
+    const { map: storageMap, storage } = createMemoryStorage();
+
+    const untouchedWs = createMockLayout({
+      explorerVisible: false,
+      untouched: true,
+      asyncClose: true,
+      tabs: [
+        { id: "c-default", panelId: "paseo/changes", paneId: "explorer-1" },
+        { id: "f-default", panelId: "paseo/files", paneId: "explorer-1" },
+      ],
+    });
+
+    const listenerBox: {
+      fn: ((ev: { hostScopeId: string; autoOpenInExplorer: boolean; autoCloseNativeChanges: boolean }) => void) | null;
+    } = { fn: null };
+
+    const mockClient = {
+      subscribe(_contract: unknown, _input: unknown, onEvent: (ev: { hostScopeId: string; autoOpenInExplorer: boolean; autoCloseNativeChanges: boolean }) => void) {
+        listenerBox.fn = onEvent;
+        return Object.assign(() => {}, { ready: Promise.resolve(), release: async () => {} });
+      },
+      workspaceLayout: () => untouchedWs.layout,
+      paseo: {
+        workspaces: {
+          subscribe: () => () => {},
+          async list(opts?: { subscribe?: object }) {
+            return {
+              entries: [{ id: "ws-new", background: false, archivingAt: null }],
+              pageInfo: { hasMore: false, nextCursor: null, prevCursor: null },
+              ...(opts?.subscribe ? { subscription: { release: async () => {} } } : {}),
+            };
+          },
+        },
+      },
+    };
+
+    const ctrl = createWorkspaceAutoLayoutController(
+      mockClient as unknown as Parameters<typeof createWorkspaceAutoLayoutController>[0],
+      storage,
+    );
+    ctrl.start();
+    listenerBox.fn!({
+      hostScopeId: "host-a",
+      autoOpenInExplorer: false,
+      autoCloseNativeChanges: true,
+    });
+    await new Promise((r) => setTimeout(r, 120));
+
+    // 默认快照下 close 为空操作：paseo/changes 仍在，绝不能写入已处理集合，并保留 layout 监听
+    assert.ok(untouchedWs.getPanelIds().includes("paseo/changes"));
+    assert.equal(storageMap.get("host-a")?.closedChanges.includes("ws-new") ?? false, false);
+    assert.equal(untouchedWs.listenerCount(), 1);
+
+    // 模拟用户首次进入该工作区物化真实布局：监听触发并完成异步关闭且释放监听
+    untouchedWs.materializeAndEmit();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.ok(!untouchedWs.getPanelIds().includes("paseo/changes"));
+    assert.equal(storageMap.get("host-a")?.closedChanges.includes("ws-new"), true);
+    assert.equal(untouchedWs.listenerCount(), 0);
+
+    ctrl.stop();
+  });
+
+  it("同 Daemon 多 --id 安装实例应隔离 Web 键、配额回退宿主后重载可回读、且多端并发冲突重试不丢记录", async () => {
+    const webStore = new Map<string, string>();
+    type HostDoc = {
+      revision: string;
+      values: {
+        installationScopeId: string;
+        buckets: Record<string, { opened: string[]; closedChanges: string[] }>;
+      };
+    };
+    const docs: Record<string, HostDoc> = {
+      installA: { revision: "r1", values: { installationScopeId: "", buckets: {} } },
+      installB: { revision: "r1", values: { installationScopeId: "", buckets: {} } },
+    };
+
+    let revSeq = 2;
+    const makeInstallClient = (installKey: "installA" | "installB") =>
+      ({
+        async rpc(contract: { name: string }, input: Record<string, unknown>) {
+          const doc = docs[installKey];
+          if (contract.name === "settings.auto-layout-state.read") {
+            return {
+              status: "ready",
+              revision: doc.revision,
+              values: structuredClone(doc.values),
+            };
+          }
+          if (contract.name === "settings.auto-layout-state.write") {
+            if (input.revision !== doc.revision) {
+              return { status: "conflict", error: "revision mismatch" };
+            }
+            const nextRev = `r${++revSeq}`;
+            docs[installKey] = {
+              revision: nextRev,
+              values: structuredClone(input.values as HostDoc["values"]),
+            };
+            return {
+              status: "saved",
+              revision: nextRev,
+              values: structuredClone(docs[installKey].values),
+            };
+          }
+          throw new Error(`Unexpected rpc: ${contract.name}`);
+        },
+      }) as unknown as Parameters<typeof createHybridAutoLayoutStorage>[0];
+
+    const makeWebBridge = (opts?: { failWrite?: boolean; platformBucket?: string }) => ({
+      read<T>(key: string) {
+        const raw = webStore.get(key);
+        return { available: true, value: raw ? (JSON.parse(raw) as T) : null };
+      },
+      write(key: string, value: unknown) {
+        if (opts?.failWrite) return false;
+        webStore.set(key, JSON.stringify(value));
+        return true;
+      },
+      remove(key: string) {
+        webStore.delete(key);
+      },
+      getPlatformBucket: () => opts?.platformBucket ?? "web-restricted",
+    });
+
+    // 1. 同 Daemon 相同 hostScopeId 下的两个 --id 安装实例：各自拥有独立 installationScopeId，互不覆盖
+    const storageA = createHybridAutoLayoutStorage(makeInstallClient("installA"), makeWebBridge());
+    const storageB = createHybridAutoLayoutStorage(makeInstallClient("installB"), makeWebBridge());
+    await storageA.applyDelta("same-host", { addOpened: ["ws-a"], addClosedChanges: ["ws-a"] });
+    await storageB.applyDelta("same-host", { addOpened: ["ws-b"] });
+    assert.deepEqual(await storageA.load("same-host"), { opened: ["ws-a"], closedChanges: ["ws-a"] });
+    assert.deepEqual(await storageB.load("same-host"), { opened: ["ws-b"], closedChanges: [] });
+
+    // 2. Web getItem 可用但 setItem 触发配额失败：自动清旧键回退写宿主，且新实例重载后能从宿主回读
+    const quotaStorage = createHybridAutoLayoutStorage(
+      makeInstallClient("installA"),
+      makeWebBridge({ failWrite: true }),
+    );
+    await quotaStorage.applyDelta("same-host", { addOpened: ["ws-quota"] });
+    const reloadedStorage = createHybridAutoLayoutStorage(
+      makeInstallClient("installA"),
+      makeWebBridge(),
+    );
+    const reloaded = await reloadedStorage.load("same-host");
+    assert.ok(reloaded?.opened.includes("ws-quota"));
+
+    // 3. 多端并发写入同一宿主桶触发 revision 冲突：delta merge 重试后两条记录均完整保留
+    const nativeClient1 = createHybridAutoLayoutStorage(makeInstallClient("installB"), {
+      read: () => ({ available: false, value: null }),
+      write: () => false,
+      remove: () => {},
+      getPlatformBucket: () => "ios",
+    });
+    const nativeClient2 = createHybridAutoLayoutStorage(makeInstallClient("installB"), {
+      read: () => ({ available: false, value: null }),
+      write: () => false,
+      remove: () => {},
+      getPlatformBucket: () => "ios",
+    });
+    await Promise.all([
+      nativeClient1.applyDelta("same-host", { addClosedChanges: ["ws-ios-1"] }),
+      nativeClient2.applyDelta("same-host", { addClosedChanges: ["ws-ios-2"] }),
+    ]);
+    const mergedIos = await nativeClient1.load("same-host");
+    assert.deepEqual([...(mergedIos?.closedChanges ?? [])].sort(), ["ws-ios-1", "ws-ios-2"]);
+  });
+
+  it("重连快照应补扫断线期间新建工作区、旧分页结果不应覆盖实时归档状态、且取消时应立刻终止后续翻页与首帧前批处理", async () => {
+    const wsActive = createMockLayout({
+      explorerVisible: false,
+      asyncClose: true,
+      tabs: [{ id: "c-act", panelId: "paseo/changes" }],
+    });
+    const wsArchDuringPage = createMockLayout({
+      explorerVisible: false,
+      asyncClose: true,
+      tabs: [{ id: "c-arch", panelId: "paseo/changes" }],
+    });
+    const wsReconnectNew = createMockLayout({
+      explorerVisible: false,
+      asyncClose: true,
+      tabs: [{ id: "c-recon", panelId: "paseo/changes" }],
+    });
+
+    const listenerBox: {
+      fn: ((ev: { hostScopeId: string; autoOpenInExplorer: boolean; autoCloseNativeChanges: boolean }) => void) | null;
+    } = { fn: null };
+    const wsUpdateBox: {
+      fn:
+        | ((
+            update:
+              | { kind: "upsert"; workspace: { id: string; archivingAt?: string | null } }
+              | { kind: "remove"; id: string },
+          ) => void)
+        | null;
+    } = { fn: null };
+    const snapshotBox: {
+      fn: ((snap: {
+        subscriptionId: string;
+        entries: Array<{ id: string; background?: boolean; archivingAt?: string | null }>;
+        pageInfo: { hasMore: boolean; nextCursor: string | null; prevCursor: string | null };
+      }) => void) | null;
+    } = { fn: null };
+
+    let listCalls = 0;
+    let page3Calls = 0;
+    let releasedStreams = 0;
+    let resolvePage2: ((val: unknown) => void) | null = null;
+    let mode: "archive-race" | "cancel-page2" | "normal" = "archive-race";
+
+    const mockClient = {
+      subscribe(_contract: unknown, _input: unknown, onEvent: (ev: { hostScopeId: string; autoOpenInExplorer: boolean; autoCloseNativeChanges: boolean }) => void) {
+        listenerBox.fn = onEvent;
+        return Object.assign(() => {}, { ready: Promise.resolve(), release: async () => {} });
+      },
+      workspaceLayout(id: string) {
+        if (id === "ws-arch") return wsArchDuringPage.layout;
+        if (id === "ws-recon") return wsReconnectNew.layout;
+        return wsActive.layout;
+      },
+      paseo: {
+        workspaces: {
+          subscribe(fn: typeof wsUpdateBox.fn) {
+            wsUpdateBox.fn = fn;
+            return () => {
+              wsUpdateBox.fn = null;
+            };
+          },
+          async list(opts?: { subscribe?: object; page?: { cursor?: string } }) {
+            listCalls += 1;
+            if (opts?.page?.cursor === "p3") {
+              page3Calls += 1;
+              return { entries: [], pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } };
+            }
+            if (opts?.page?.cursor === "p2") {
+              return new Promise((resolve) => {
+                resolvePage2 = resolve;
+              });
+            }
+            if (opts?.subscribe && (mode === "archive-race" || mode === "cancel-page2")) {
+              return {
+                subscriptionId: "sub-1",
+                entries: [
+                  { id: "ws-act", background: false, archivingAt: null },
+                  { id: "ws-arch", background: false, archivingAt: null },
+                ],
+                pageInfo: { hasMore: true, nextCursor: "p2", prevCursor: null },
+                subscription: {
+                  subscriptionId: "sub-1",
+                  subscribe(obs: { snapshot: NonNullable<typeof snapshotBox.fn> }) {
+                    snapshotBox.fn = obs.snapshot;
+                    return () => {
+                      snapshotBox.fn = null;
+                    };
+                  },
+                  release: async () => {
+                    releasedStreams += 1;
+                  },
+                },
+              };
+            }
+            return {
+              entries: [{ id: "ws-act", background: false, archivingAt: null }],
+              pageInfo: { hasMore: false, nextCursor: null, prevCursor: null },
+            };
+          },
+        },
+      },
+    };
+
+    const ctrl = createWorkspaceAutoLayoutController(
+      mockClient as unknown as Parameters<typeof createWorkspaceAutoLayoutController>[0],
+    );
+    ctrl.start();
+
+    // 1. 首帧到达前发起「立即应用」，随后首帧收到全关闭：应立即取消，不改动任何布局
+    const earlyApply = ctrl.applyAllNow({ autoOpenInExplorer: true, autoCloseNativeChanges: true });
+    listenerBox.fn!({
+      hostScopeId: "host-r",
+      autoOpenInExplorer: false,
+      autoCloseNativeChanges: false,
+    });
+    const earlySummary = await earlyApply;
+    assert.equal(earlySummary.cancelled, true);
+    assert.deepEqual(wsActive.calls, []);
+
+    // 2. 开启开关进入分页拉取：第 1 页含 ws-arch，第 2 页挂起期间收到 ws-arch 归档事件，放行第 2 页后绝不改动 ws-arch
+    listenerBox.fn!({
+      hostScopeId: "host-r",
+      autoOpenInExplorer: true,
+      autoCloseNativeChanges: true,
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    wsUpdateBox.fn?.({
+      kind: "upsert",
+      workspace: { id: "ws-arch", archivingAt: "2026-12-11T00:00:00Z" },
+    });
+    resolvePage2!({
+      entries: [],
+      pageInfo: { hasMore: false, nextCursor: null, prevCursor: null },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.deepEqual(wsActive.getExplorerPanelIds(), ["git-panel/source-control"]);
+    assert.deepEqual(wsArchDuringPage.calls, []);
+
+    // 3. 断线重连后收到新快照（含断线期间新建的 ws-recon）：即使开关值未变也应自动补扫处理 ws-recon
+    assert.ok(snapshotBox.fn);
+    snapshotBox.fn({
+      subscriptionId: "sub-2",
+      entries: [
+        { id: "ws-act", background: false, archivingAt: null },
+        { id: "ws-recon", background: false, archivingAt: null },
+      ],
+      pageInfo: { hasMore: false, nextCursor: null, prevCursor: null },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.deepEqual(wsReconnectNew.getExplorerPanelIds(), ["git-panel/source-control"]);
+
+    // 4. 保存无关设置（开关未变且 watcher 已就绪）仍跳过冗余拉取
+    const callsBeforeNoop = listCalls;
+    listenerBox.fn!({
+      hostScopeId: "host-r",
+      autoOpenInExplorer: true,
+      autoCloseNativeChanges: true,
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(listCalls, callsBeforeNoop);
+
+    // 5. 关闭再重开进入第 2 页挂起态，在放行第 2 页前关闭开关：不应继续请求第 3 页且立刻释放流
+    listenerBox.fn!({
+      hostScopeId: "host-r",
+      autoOpenInExplorer: false,
+      autoCloseNativeChanges: false,
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    mode = "cancel-page2";
+    resolvePage2 = null;
+    listenerBox.fn!({
+      hostScopeId: "host-r",
+      autoOpenInExplorer: true,
+      autoCloseNativeChanges: false,
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    const releasedBeforeCancel = releasedStreams;
+    listenerBox.fn!({
+      hostScopeId: "host-r",
+      autoOpenInExplorer: false,
+      autoCloseNativeChanges: false,
+    });
+    resolvePage2!({
+      entries: [],
+      pageInfo: { hasMore: true, nextCursor: "p3", prevCursor: null },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(page3Calls, 0);
+    assert.equal(releasedStreams, releasedBeforeCancel + 1);
+
+    ctrl.stop();
+  });
+
+  it("立即应用应正确等待异步关闭结算并区分已完成与未水合工作区", async () => {
+    const readyWs = createMockLayout({
+      explorerVisible: false,
+      asyncClose: true,
+      tabs: [{ id: "c-ready", panelId: "paseo/changes" }],
+    });
+    const coldWs = createMockLayout({ explorerVisible: false, tabs: [] });
+    const mockClient = {
+      subscribe: () => Object.assign(() => {}, { ready: Promise.resolve(), release: async () => {} }),
+      workspaceLayout: (id: string) => (id === "ws-ready" ? readyWs.layout : coldWs.layout),
+      paseo: {
+        workspaces: {
+          subscribe: () => () => {},
+          async list() {
+            return {
+              entries: [
+                { id: "ws-ready", background: false, archivingAt: null },
+                { id: "ws-cold", background: false, archivingAt: null },
+              ],
+              pageInfo: { hasMore: false, nextCursor: null, prevCursor: null },
+            };
+          },
+        },
+      },
+    };
+    const ctrl = createWorkspaceAutoLayoutController(
+      mockClient as unknown as Parameters<typeof createWorkspaceAutoLayoutController>[0],
+    );
+    const summary = await ctrl.applyAllNow({
+      autoOpenInExplorer: true,
+      autoCloseNativeChanges: true,
+    });
+    assert.equal(summary.cancelled, false);
+    assert.equal(summary.total, 2);
+    assert.equal(summary.appliedCount, 1);
+    assert.equal(summary.skippedCount, 1);
+    assert.equal(summary.openedCount, 1);
+    assert.equal(summary.closedCount, 1);
+    assert.equal(readyWs.calls.filter((c) => c === "close:c-ready").length, 1);
+    ctrl.stop();
+  });
+
+  it("配置订阅 ready 拒绝时应被内部接管而不产生未处理 rejection", async () => {
+    let unhandled = false;
+    const onUnhandled = () => {
+      unhandled = true;
+    };
+    process.once("unhandledRejection", onUnhandled);
+    try {
+      const mockClient = {
+        subscribe: () =>
+          Object.assign(() => {}, {
+            ready: Promise.reject(new Error("settings io error")),
+            release: async () => {},
+          }),
+        workspaceLayout: () => createMockLayout({ explorerVisible: false, tabs: [] }).layout,
+        paseo: {
+          workspaces: {
+            subscribe: () => () => {},
+            list: async () => ({
+              entries: [],
+              pageInfo: { hasMore: false, nextCursor: null, prevCursor: null },
+            }),
+          },
+        },
+      };
+      const ctrl = createWorkspaceAutoLayoutController(
+        mockClient as unknown as Parameters<typeof createWorkspaceAutoLayoutController>[0],
+      );
+      ctrl.start();
+      await new Promise((r) => setTimeout(r, 20));
+      ctrl.stop();
+      assert.equal(unhandled, false);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
     }
   });
 });

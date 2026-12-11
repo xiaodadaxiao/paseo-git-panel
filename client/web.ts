@@ -66,6 +66,14 @@ declare const navigator:
     }
   | undefined;
 
+declare const localStorage:
+  | {
+      getItem(key: string): string | null;
+      setItem(key: string, value: string): void;
+      removeItem(key: string): void;
+    }
+  | undefined;
+
 /**
  * 读取当前桌面端的提交快捷键提示文案（macOS Web 显示 ⌘Enter，Windows/Linux Web 显示 Ctrl+Enter，原生端返回 null）
  */
@@ -520,4 +528,77 @@ export function subscribePageVisibility(listener: (visible: boolean) => void): (
   return () => {
     sub.remove();
   };
+}
+
+/**
+ * Web 端本地存储读取结果（显式区分“不支持/被禁止”与“键不存在”，便于在受限浏览器或移动端回退到宿主存储）
+ */
+export interface WebStorageReadResult<T> {
+  /** 当前运行环境是否允许使用 localStorage */
+  available: boolean;
+  /** 解析出的 JSON 数据（不存在或解析失败时为 null） */
+  value: T | null;
+}
+
+/**
+ * 在桌面/Web 端安全读取 localStorage 中的 JSON 数据（将 localStorage 属性访问完全置于 try 内，避免浏览器禁用站点存储时抛出 SecurityError）
+ */
+export function readWebStorageJson<T>(key: string): WebStorageReadResult<T> {
+  if (Platform.OS !== "web") {
+    return { available: false, value: null };
+  }
+  try {
+    if (typeof localStorage === "undefined") {
+      return { available: false, value: null };
+    }
+    const raw = localStorage.getItem(key);
+    if (!raw) {
+      return { available: true, value: null };
+    }
+    return { available: true, value: JSON.parse(raw) as T };
+  } catch {
+    return { available: false, value: null };
+  }
+}
+
+/**
+ * 在桌面/Web 端安全写入 localStorage 的 JSON 数据（返回是否写入成功；原生端或禁止站点存储/配额不足时安全返回 false）
+ */
+export function writeWebStorageJson(key: string, value: unknown): boolean {
+  if (Platform.OS !== "web") {
+    return false;
+  }
+  try {
+    if (typeof localStorage === "undefined") {
+      return false;
+    }
+    localStorage.setItem(key, JSON.stringify(value));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 在桌面/Web 端安全删除 localStorage 指定键（回退到宿主存储时清理残留旧键）
+ */
+export function removeWebStorageItem(key: string): void {
+  if (Platform.OS !== "web") {
+    return;
+  }
+  try {
+    if (typeof localStorage === "undefined") {
+      return;
+    }
+    localStorage.removeItem(key);
+  } catch {
+    // 忽略禁止站点存储时的安全异常
+  }
+}
+
+/**
+ * 获取当前客户端平台桶标识（用于回退到 Daemon 宿主存储时区分 ios / android / web-restricted）
+ */
+export function getAutoLayoutPlatformBucket(): string {
+  return Platform.OS === "web" ? "web-restricted" : Platform.OS;
 }

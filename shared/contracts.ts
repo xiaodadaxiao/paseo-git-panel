@@ -1,4 +1,4 @@
-import { defineRpc } from "@getpaseo/plugin";
+import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 
 /**
@@ -718,3 +718,27 @@ export const codePreviewParamsSchema = z.object({
 
 /** 代码高亮预览面板参数类型 */
 export type CodePreviewParams = z.infer<typeof codePreviewParamsSchema>;
+
+/**
+ * 工作区自动布局配置事件模型（由 Daemon 实时推送给客户端后台协调器）
+ */
+export const layoutSettingsEventSchema = z.object({
+  /** 当前 Daemon 宿主与插件安装实例的稳定隔离标识（用于客户端多宿主本地存储分桶） */
+  hostScopeId: z.string().min(1),
+  /** 是否在工作区 Explorer 栏中默认打开 Git 面板（不展开已隐藏的侧边栏） */
+  autoOpenInExplorer: z.boolean(),
+  /** 是否自动关闭原生「更改 (Changes)」面板 */
+  autoCloseNativeChanges: z.boolean(),
+});
+
+/** 工作区自动布局配置事件类型 */
+export type LayoutSettingsEvent = z.infer<typeof layoutSettingsEventSchema>;
+
+/**
+ * 订阅插件工作区自动布局开关变更（Daemon 侧注册设置后立即推送初始值并在修改时实时广播）
+ */
+export const layoutSettingsSubscription = defineSubscription({
+  name: "settings.layout-watch",
+  input: z.object({}),
+  event: layoutSettingsEventSchema,
+});
