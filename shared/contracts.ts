@@ -119,6 +119,19 @@ export const repoSnapshotSchema = z.object({
   head: z.string().nullable(),
   /** 当前分支跟踪的上游远程分支 */
   upstream: z.string().nullable(),
+  /** 已配置上游跟踪但本地跟踪引用缺失（如空远端首次提交或远端分支已被 prune） */
+  upstreamGone: z.boolean(),
+  /** 上游跟踪引用缺失时从 Git 配置解析出的原目标远端与分支（防止异名上游被静默改绑） */
+  upstreamTarget: z
+    .object({
+      /** 原配置远程仓库名 */
+      remote: z.string(),
+      /** 原配置远程分支名（不含 refs/heads/） */
+      branch: z.string(),
+    })
+    .nullable(),
+  /** 仓库已配置的远程仓库名列表（用于判断是否可发布分支与多 remote 选择） */
+  remotes: z.array(z.string()),
   /** 领先上游提交数 */
   ahead: z.number().int(),
   /** 落后上游提交数 */
@@ -314,6 +327,10 @@ export const commitRpc = defineRpc({
     amend: z.boolean(),
     /** 是否在提交前自动暂存全部普通变更（排除子仓） */
     stageAll: z.boolean(),
+    /** 仅当暂存区为空时才执行自动暂存（用于 Smart Commit 确认路径，防止确认期间并发手动暂存后误暂存无关文件） */
+    stageAllIfEmptyOnly: z.boolean().optional(),
+    /** 期望提交的本地分支名（写锁内二次核验，防弹窗期间切换分支导致错分支提交；detached HEAD 时传 null） */
+    expectedBranch: z.string().nullable().optional(),
   }),
   output: z.object({
     /** 提交是否成功 */
@@ -322,7 +339,15 @@ export const commitRpc = defineRpc({
     stagedApplied: z.boolean(),
     /** 结构化校验失败码（供客户端按当前界面语言本地化展示） */
     errorCode: z
-      .enum(["conflicts", "no_commits_amend", "empty_message", "no_staged", "missing_identity"])
+      .enum([
+        "conflicts",
+        "no_commits_amend",
+        "empty_message",
+        "no_staged",
+        "missing_identity",
+        "branch_changed",
+        "staged_changed",
+      ])
       .optional(),
     /** 关联数量参数（如未解决冲突数） */
     errorCount: z.number().int().optional(),
@@ -339,6 +364,7 @@ export const syncPhaseDetailSchema = z.object({
     "fetching",
     "pulling",
     "pushing",
+    "publishing",
     "sync_pulling",
     "sync_pushing",
     "completed",
@@ -368,7 +394,13 @@ export const syncStartRpc = defineRpc({
     /** 仓库标识 */
     repoId: z.string().min(1),
     /** 远程同步动作类型 */
-    action: z.enum(["fetch", "pull", "push", "sync"]),
+    action: z.enum(["fetch", "pull", "push", "sync", "publish"]),
+    /** 发布分支时指定的目标远程仓库名（多 remote 场景透传，服务端白名单校验） */
+    remote: z.string().min(1).optional(),
+    /** 期望操作的当前本地分支名（写锁内二次核验，防止弹窗期间切换分支误推） */
+    expectedBranch: z.string().min(1).optional(),
+    /** 上游跟踪引用缺失时的原目标远程分支名（防止异名上游静默改绑） */
+    targetBranch: z.string().min(1).optional(),
     /** 客户端生成的幂等请求 ID（防止重复触发） */
     requestId: z.string().min(1),
   }),

@@ -323,6 +323,19 @@ export function SettingsScreen({ theme, layout, onApplyLayoutNow }: SettingsScre
         </SettingsCard>
       </SettingsSection>
 
+      {/* Git 提交行为设置 */}
+      <SettingsSection title={t("settings.sectionGitBehavior")}>
+        <SettingsCard>
+          <SettingsSwitch
+            label={t("settings.enableSmartCommitLabel")}
+            hint={t("settings.enableSmartCommitHint")}
+            value={settings.values.enableSmartCommit}
+            disabled={settings.saving}
+            onValueChange={(value) => void savePatch({ enableSmartCommit: value })}
+          />
+        </SettingsCard>
+      </SettingsSection>
+
       {/* 主题与配色设置 */}
       <SettingsSection title={t("settings.sectionThemeAndOpen")}>
         <SettingsCard>

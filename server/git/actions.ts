@@ -20,7 +20,7 @@ import type {
 import { chunkPaths, enqueueGitWrite, runGit, runGitWithLiteralPaths } from "./exec";
 import { assertPathWithinRoot, type DiscoveredRepo } from "./repos";
 import { markRepoMutated } from "./scheduler";
-import { expandUntrackedDirectory, readRepoStatus } from "./status";
+import { expandUntrackedDirectory, listRepoRemotes, readRepoStatus, resolveConfiguredUpstream } from "./status";
 import { resolveTrustedRepo } from "./workspace";
 
 const execFileAsync = promisify(execFile);
@@ -636,6 +636,16 @@ export async function handleCommit(
       try {
         const live = await readRepoStatus(repo.root, repo.gitDir);
 
+        // 在任何 Git 写入（含自动暂存）前核验当前分支未在确认弹窗期间被切换
+        if (input.expectedBranch !== undefined && live.branch !== input.expectedBranch) {
+          return {
+            ok: false,
+            stagedApplied: false,
+            errorCode: "branch_changed" as const,
+            error: `Active branch changed from "${input.expectedBranch ?? "(detached)"}" to "${live.branch ?? "(detached)"}". Refresh and retry.`,
+          };
+        }
+
         if (live.conflicts.length > 0) {
           return {
             ok: false,
@@ -646,12 +656,7 @@ export async function handleCommit(
           };
         }
 
-        if (input.stageAll) {
-          const count = await stageAllSafeInQueue(repo);
-          stagedApplied = count > 0;
-        }
-
-        // Rebase 进行中：直接继续 rebase
+        // Rebase 进行中：直接继续 rebase（禁止在 rebase 态自动暂存无关工作区改动）
         if (live.operation === "rebase") {
           await runGit(repo.root, ["rebase", "--continue"], {
             env: { GIT_EDITOR: "true" },
@@ -681,9 +686,24 @@ export async function handleCommit(
           };
         }
 
-        // MERGE_HEAD 存在时即使所有冲突选 ours 导致 index 与 HEAD 一致，也允许生成双亲合并提交
+        // Smart Commit 路径：若确认期间其他客户端已手动暂存了文件，拒绝顺带暂存其余未暂存文件
+        if (input.stageAll && input.stageAllIfEmptyOnly && live.staged.length > 0) {
+          return {
+            ok: false,
+            stagedApplied: false,
+            errorCode: "staged_changed" as const,
+            error: "Staged changes appeared before Smart Commit ran. Review staged files and retry.",
+          };
+        }
+
+        // MERGE_HEAD 存在时禁止自动暂存无关工作区文件；即使所有冲突选 ours 导致 index 与 HEAD 一致，也允许生成双亲合并提交
         const isMergeCommit = live.operation === "merge";
-        const afterStage = input.stageAll ? await readRepoStatus(repo.root, repo.gitDir) : live;
+        if (input.stageAll && !isMergeCommit) {
+          const count = await stageAllSafeInQueue(repo);
+          stagedApplied = count > 0;
+        }
+
+        const afterStage = stagedApplied ? await readRepoStatus(repo.root, repo.gitDir) : live;
         if (!input.amend && !isMergeCommit && afterStage.staged.length === 0) {
           return {
             ok: false,
@@ -739,44 +759,54 @@ function pruneExpiredSyncJobs(): void {
 }
 
 /**
- * 解析当前检出分支及其上游配置
+ * 解析当前检出分支及其上游配置（含受限 fetch refspec 下的原始 branch.<name>.remote/merge 兜底）
  */
 async function resolveBranchAndUpstream(repoRoot: string): Promise<{
   /** 当前短分支名 */
   branch: string;
   /** 远程名（如 origin） */
   remote: string | null;
-  /** 上游分支名（不含 refs/heads/） */
+  /** 上游分支名（不含 refs/heads/；若配置了非标准 refs/* 引用则为 null） */
   upstreamBranch: string | null;
+  /** 原始上游引用名（仅在配置了非标准引用时用于报错） */
+  rawMergeRef: string | null;
 }> {
   const branch = (await runGit(repoRoot, ["symbolic-ref", "--quiet", "--short", "HEAD"], { accept: [1] })).trim();
   if (!branch) {
     throw new Error("Repository is in detached HEAD state. Switch to a local branch before syncing.");
   }
-  const raw = (
-    await runGit(
-      repoRoot,
-      ["for-each-ref", "--format=%(upstream:remotename)%00%(upstream:remoteref)", `refs/heads/${branch}`],
-    )
-  ).trim();
-  const [remote, fullRef] = raw.split("\0");
-  if (!remote || !fullRef) {
-    return { branch, remote: null, upstreamBranch: null };
+  const configured = await resolveConfiguredUpstream(repoRoot, branch);
+  if (!configured) {
+    return { branch, remote: null, upstreamBranch: null, rawMergeRef: null };
   }
   return {
     branch,
-    remote,
-    upstreamBranch: fullRef.replace(/^refs\/heads\//, ""),
+    remote: configured.remote,
+    upstreamBranch: configured.branch,
+    rawMergeRef: configured.rawMergeRef,
   };
 }
 
 /**
- * 执行具体远程同步流程（Sync 显式采用 --ff-only 拉取成功后再推送）
+ * 远程同步执行附加参数（用于发布分支目标校验与防弹窗期间切分支误推）
+ */
+interface ExecuteSyncOptions {
+  /** 指定的目标远程仓库名 */
+  remote?: string;
+  /** 期望操作的本地分支名 */
+  expectedBranch?: string;
+  /** 上游引用缺失时客户端展示的原目标远程分支名 */
+  targetBranch?: string;
+}
+
+/**
+ * 执行具体远程同步流程（支持 Fetch / Pull / Push / Sync / Publish，Sync 显式采用 --ff-only 拉取后再推送）
  */
 async function executeSyncAction(
   repo: DiscoveredRepo,
-  action: "fetch" | "pull" | "push" | "sync",
+  action: "fetch" | "pull" | "push" | "sync" | "publish",
   onPhase: (phase: string, detail: SyncPhaseDetail) => void,
+  options: ExecuteSyncOptions = {},
 ): Promise<void> {
   if (action === "fetch") {
     onPhase("Fetching remote updates...", { code: "fetching" });
@@ -784,7 +814,90 @@ async function executeSyncAction(
     return;
   }
 
-  const { branch, remote, upstreamBranch } = await resolveBranchAndUpstream(repo.root);
+  const { branch, remote, upstreamBranch, rawMergeRef } = await resolveBranchAndUpstream(repo.root);
+  if (options.expectedBranch && branch !== options.expectedBranch) {
+    throw new Error(
+      `Active branch changed from "${options.expectedBranch}" to "${branch}". Refresh and retry.`,
+    );
+  }
+
+  if (action === "publish") {
+    const hasHead = await hasHeadCommit(repo.root);
+    if (!hasHead) {
+      throw new Error("Cannot publish branch: this repository has no commits yet.");
+    }
+    const remotes = await listRepoRemotes(repo.root);
+    if (remotes.length === 0) {
+      throw new Error("No Git remote configured for this repository.");
+    }
+
+    let targetRemote: string;
+    let remoteBranch: string;
+
+    // 只要分支在 Git 配置中已绑定上游 remote，一律禁止落入「无上游」兜底分支，防止静默改绑到其他远端或同名分支
+    if (remote) {
+      if (!upstreamBranch && rawMergeRef) {
+        throw new Error(
+          `Branch "${branch}" is configured with non-branch upstream ref "${rawMergeRef}" on "${remote}". Push manually from terminal to avoid overwriting upstream config.`,
+        );
+      }
+      if (!remotes.includes(remote)) {
+        throw new Error(
+          `Branch "${branch}" tracks missing remote "${remote}". Update or unset its upstream configuration before publishing.`,
+        );
+      }
+      if (!upstreamBranch) {
+        throw new Error(
+          `Branch "${branch}" has incomplete upstream configuration on "${remote}". Update or unset its upstream configuration before publishing.`,
+        );
+      }
+      // 保留原有上游绑定关系（尤其是本地跟踪引用缺失且本地/远端分支异名时，绝不静默改绑为同名分支）
+      if (options.remote && options.remote !== remote) {
+        throw new Error(
+          `Upstream remote for branch "${branch}" changed to "${remote}". Refresh and retry.`,
+        );
+      }
+      if (options.targetBranch && options.targetBranch !== upstreamBranch) {
+        throw new Error(
+          `Upstream target branch for "${branch}" changed to "${upstreamBranch}". Refresh and retry.`,
+        );
+      }
+      targetRemote = remote;
+      remoteBranch = upstreamBranch;
+    } else {
+      if (options.targetBranch && options.targetBranch !== branch) {
+        throw new Error(
+          `Upstream configuration for branch "${branch}" changed. Refresh and retry.`,
+        );
+      }
+      if (options.remote) {
+        if (!remotes.includes(options.remote)) {
+          throw new Error(`Git remote "${options.remote}" does not exist.`);
+        }
+        targetRemote = options.remote;
+      } else if (remotes.length === 1) {
+        targetRemote = remotes[0];
+      } else {
+        throw new Error(
+          `Multiple Git remotes exist (${remotes.join(", ")}). Please select a target remote to publish.`,
+        );
+      }
+      remoteBranch = branch;
+    }
+
+    onPhase(`Publishing ${branch} to ${targetRemote}/${remoteBranch}...`, {
+      code: "publishing",
+      remote: targetRemote,
+      branch: remoteBranch,
+    });
+    await runGit(
+      repo.root,
+      ["push", "--set-upstream", "--", targetRemote, `refs/heads/${branch}:refs/heads/${remoteBranch}`],
+      { timeoutMs: REMOTE_TIMEOUT_MS },
+    );
+    return;
+  }
+
   if (!remote || !upstreamBranch) {
     throw new Error(`Branch "${branch}" has no upstream branch configured for ${action}.`);
   }
@@ -795,7 +908,7 @@ async function executeSyncAction(
       remote,
       branch: upstreamBranch,
     });
-    await runGit(repo.root, ["pull", "--ff-only", "--tags", remote, upstreamBranch], {
+    await runGit(repo.root, ["pull", "--ff-only", "--tags", "--", remote, upstreamBranch], {
       timeoutMs: REMOTE_TIMEOUT_MS,
     });
     return;
@@ -807,7 +920,7 @@ async function executeSyncAction(
       remote,
       branch: upstreamBranch,
     });
-    await runGit(repo.root, ["push", remote, `${branch}:${upstreamBranch}`], {
+    await runGit(repo.root, ["push", "--", remote, `refs/heads/${branch}:refs/heads/${upstreamBranch}`], {
       timeoutMs: REMOTE_TIMEOUT_MS,
     });
     return;
@@ -819,7 +932,7 @@ async function executeSyncAction(
     remote,
     branch: upstreamBranch,
   });
-  await runGit(repo.root, ["pull", "--ff-only", "--tags", remote, upstreamBranch], {
+  await runGit(repo.root, ["pull", "--ff-only", "--tags", "--", remote, upstreamBranch], {
     timeoutMs: REMOTE_TIMEOUT_MS,
   });
 
@@ -832,7 +945,7 @@ async function executeSyncAction(
       branch: upstreamBranch,
       count: aheadCount,
     });
-    await runGit(repo.root, ["push", remote, `${branch}:${upstreamBranch}`], {
+    await runGit(repo.root, ["push", "--", remote, `refs/heads/${branch}:refs/heads/${upstreamBranch}`], {
       timeoutMs: REMOTE_TIMEOUT_MS,
     });
   }
@@ -899,10 +1012,19 @@ export async function handleSyncStart(
   void enqueueGitWrite(repo.commonDir, async () => {
     record.status = "running";
     try {
-      await executeSyncAction(repo, input.action, (phase, detail) => {
-        record.phase = phase;
-        record.phaseDetail = detail;
-      });
+      await executeSyncAction(
+        repo,
+        input.action,
+        (phase, detail) => {
+          record.phase = phase;
+          record.phaseDetail = detail;
+        },
+        {
+          remote: input.remote,
+          expectedBranch: input.expectedBranch,
+          targetBranch: input.targetBranch,
+        },
+      );
       record.status = "succeeded";
       record.phase = "Completed";
       record.phaseDetail = { code: "completed" };

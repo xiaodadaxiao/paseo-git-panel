@@ -19,7 +19,21 @@ import {
 } from "../../shared/contracts";
 import { CompactIconButton, PillButton } from "../components/CodeText";
 import { ConfirmModal, type ConfirmDialogState } from "../components/ConfirmModal";
+import {
+  RemotePickerModal,
+  SmartCommitModal,
+  type RemotePickerDialogState,
+  type SmartCommitDialogState,
+} from "../components/GitActionModal";
 import { RepoSection, type TreeExpandCommand } from "../components/RepoSection";
+import {
+  computeVisibleRepos,
+  isRepoActionable,
+  isRepoExpandedInList,
+  reconcileRetainedCommitsAfterSnapshot,
+  type PendingRetainClearMap,
+  type RetainedCommitMap,
+} from "../git/actionButton";
 import { useAppearanceConfig } from "../hooks/useAppearanceConfig";
 import { messages } from "../i18n";
 import { openCodePreviewTabWithPreview, openDiffTabWithPreview, openFileInPaseo } from "../tabPreview";
@@ -46,18 +60,6 @@ const DEFAULT_SC_STATE: z.infer<typeof scTabStateSchema> = {
   collapsedRepoIds: [],
   includeParent: false,
 };
-
-/**
- * 判断仓库快照是否存在未提交更改
- */
-function isRepoDirty(repo: RepoSnapshot): boolean {
-  return (
-    repo.conflicts.length > 0 ||
-    repo.staged.length > 0 ||
-    repo.changes.length > 0 ||
-    repo.operation !== null
-  );
-}
 
 /**
  * 计算仓库总变更数
@@ -97,17 +99,45 @@ export function SourceControlPanel({
   const queryClient = useQueryClient();
   const toast = useToast();
   const { t } = useTranslation(messages);
-  const { ui, diffPalette, openFileTarget } = useAppearanceConfig(theme, layout.platform, layout.compact);
+  const { ui, diffPalette, openFileTarget, enableSmartCommit, saveEnableSmartCommit } = useAppearanceConfig(
+    theme,
+    layout.platform,
+    layout.compact,
+  );
 
   const [state, setState] = useTabState(tab, scTabStateSchema, DEFAULT_SC_STATE);
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | null>(null);
+  /** Smart Commit 确认弹窗状态 */
+  const [smartCommitDialog, setSmartCommitDialog] = useState<SmartCommitDialogState | null>(null);
+  /** 多远程仓库选择弹窗状态 */
+  const [remotePickerDialog, setRemotePickerDialog] = useState<RemotePickerDialogState | null>(null);
+  /** 会话级临时提交保留态与待核验释放表（原子状态、按工作区隔离，绝不写入持久化的 pinnedRepoIds） */
+  const [retentionState, setRetentionState] = useState<{
+    /** 当前临时保留的已提交仓库映射 */
+    retained: RetainedCommitMap;
+    /** 远程同步完成后待新有效快照释放的仓库映射 */
+    pendingClear: PendingRetainClearMap;
+  }>(() => ({ retained: {}, pendingClear: {} }));
+  const retainedCommits = retentionState.retained;
+  /** 正在执行远程同步任务的仓库 ID 集合（防止筛选/折叠导致组件卸载丢失轮询） */
+  const [activeSyncRepoIds, setActiveSyncRepoIds] = useState<Set<string>>(() => new Set());
   const [pageVisible, setPageVisible] = useState(() => isPageVisible());
   const [refreshEpoch, setRefreshEpoch] = useState(0);
   const [expandCommand, setExpandCommand] = useState<TreeExpandCommand | null>(null);
   const [singleRepoAllExpanded, setSingleRepoAllExpanded] = useState(true);
   const forceNextRef = useRef(false);
+  /** 客户端收到的快照单调序号（避免依赖跨宿主时钟比对） */
+  const snapshotSeqRef = useRef(0);
 
   useEffect(() => subscribePageVisibility(setPageVisible), []);
+
+  // 切换工作区时重置会话级保留态、活跃同步标记与弹窗，避免跨工作区残留
+  useEffect(() => {
+    setRetentionState({ retained: {}, pendingClear: {} });
+    setActiveSyncRepoIds(new Set());
+    setSmartCommitDialog(null);
+    setRemotePickerDialog(null);
+  }, [workspaceId]);
 
   const queryKey = useMemo(
     () => ["git-panel", "snapshot", workspaceId, state.includeParent ? "parent" : "inside"],
@@ -133,41 +163,117 @@ export function SourceControlPanel({
     staleTime: 1_500,
   });
 
-  const repos = snapshotQuery.data?.repos ?? [];
-  const parentOffer = snapshotQuery.data?.parentOffer ?? null;
+  const snapshotData = snapshotQuery.data;
+  const repos = snapshotData?.repos ?? [];
+  const parentOffer = snapshotData?.parentOffer ?? null;
   const isMultiRepo = repos.length > 1;
+
+  // 每次新快照到达时推进序号：交由纯函数原子收敛切分支/已移除/同步后有效快照释放（失败或陈旧快照持续等待不误清）
+  useEffect(() => {
+    if (!snapshotData) return;
+    snapshotSeqRef.current += 1;
+    const currentSeq = snapshotSeqRef.current;
+    const latestRepos = snapshotData.repos;
+
+    setRetentionState((prev) => {
+      const reconciled = reconcileRetainedCommitsAfterSnapshot(
+        prev.retained,
+        prev.pendingClear,
+        latestRepos,
+        currentSeq,
+      );
+      if (reconciled.retained === prev.retained && reconciled.pendingClear === prev.pendingClear) {
+        return prev;
+      }
+      return reconciled;
+    });
+  }, [snapshotData]);
 
   const pinnedSet = useMemo(() => new Set(state.pinnedRepoIds), [state.pinnedRepoIds]);
   const collapsedSet = useMemo(() => new Set(state.collapsedRepoIds), [state.collapsedRepoIds]);
 
-  const dirtyRepos = useMemo(() => repos.filter(isRepoDirty), [repos]);
-
-  // 方案 A 可见仓库策略：
-  // - 单仓直接展示；
-  // - 多仓「仅看变更」只展示有变动的仓库（若全部仓都干净，自动退回展示全部仓库方便同步/查看）；
-  // - 多仓「全部仓库」展示所有发现的仓库；展开状态独立控制，不污染筛选条件。
-  const visibleRepos = useMemo(() => {
-    if (!isMultiRepo) return repos;
-    if (!state.onlyDirty) return repos;
-    return dirtyRepos.length > 0 ? dirtyRepos : repos;
-  }, [isMultiRepo, repos, state.onlyDirty, dirtyRepos]);
-
-  // 仅将有变更或用户手动展开的仓库上报为高优先级（服务端已限制干净仓热刷新上限，避免轮询风暴）
-  const isRepoExpanded = useCallback(
-    (repo: RepoSnapshot) => {
-      if (!isMultiRepo) return true;
-      if (collapsedSet.has(repo.repoId)) return false;
-      if (isRepoDirty(repo) || pinnedSet.has(repo.repoId)) return true;
-      return false;
-    },
-    [isMultiRepo, collapsedSet, pinnedSet],
+  /** 存在未提交改动、待同步提交、刚提交临时保留或活跃远程任务的仓库集合 */
+  const actionableRepos = useMemo(
+    () => repos.filter((repo) => isRepoActionable(repo, retainedCommits, activeSyncRepoIds)),
+    [repos, retainedCommits, activeSyncRepoIds],
   );
 
+  // 方案 A 可见仓库策略（统一复用纯函数）：
+  // - 单仓直接展示；
+  // - 多仓「仅看变更」展示存在未提交改动、待同步提交、刚提交待发布或正在同步中的仓库（全仓干净时退回展示全部仓库）；
+  // - 多仓「全部仓库」展示所有发现的仓库。
+  const visibleRepos = useMemo(
+    () => computeVisibleRepos(repos, state.onlyDirty, retainedCommits, activeSyncRepoIds),
+    [repos, state.onlyDirty, retainedCommits, activeSyncRepoIds],
+  );
+
+  /** 判断指定仓库区块当前是否处于展开态 */
+  const isRepoExpanded = useCallback(
+    (repo: RepoSnapshot) =>
+      isRepoExpandedInList(repo, isMultiRepo, collapsedSet, pinnedSet, retainedCommits, activeSyncRepoIds),
+    [isMultiRepo, collapsedSet, pinnedSet, retainedCommits, activeSyncRepoIds],
+  );
+
+  // 将已展开且有待处理状态（含未提交改动与待同步提交）的仓库上报高优先级（服务端仍受干净展开仓上限保护）
   useEffect(() => {
     expandedHintRef.current = visibleRepos
-      .filter((r) => isRepoDirty(r) && isRepoExpanded(r))
+      .filter((r) => isRepoActionable(r, retainedCommits, activeSyncRepoIds) && isRepoExpanded(r))
       .map((r) => r.repoId);
-  }, [visibleRepos, isRepoExpanded]);
+  }, [visibleRepos, isRepoExpanded, retainedCommits, activeSyncRepoIds]);
+
+  /**
+   * 仓库在本面板提交成功后、触发刷新前登记临时保留态，确保提交后不会瞬间隐藏或折叠
+   */
+  const handleRepoCommitted = useCallback(
+    (repo: RepoSnapshot) => {
+      setRetentionState((prev) => {
+        const nextPending = { ...prev.pendingClear };
+        delete nextPending[repo.repoId];
+        return {
+          retained: {
+            ...prev.retained,
+            [repo.repoId]: { branch: repo.branch },
+          },
+          pendingClear: nextPending,
+        };
+      });
+      if (state.collapsedRepoIds.includes(repo.repoId)) {
+        setState({
+          ...state,
+          collapsedRepoIds: state.collapsedRepoIds.filter((id) => id !== repo.repoId),
+        });
+      }
+    },
+    [setState, state],
+  );
+
+  /**
+   * 远程推送/同步/发布完成后登记等待下一份有效快照核验再释放临时保留态
+   */
+  const handleRepoRemoteSynced = useCallback((repoId: string) => {
+    const syncedSeq = snapshotSeqRef.current;
+    setRetentionState((prev) => ({
+      retained: prev.retained,
+      pendingClear: {
+        ...prev.pendingClear,
+        [repoId]: { syncedSeq },
+      },
+    }));
+  }, []);
+
+  /**
+   * 登记或移除正在执行远程同步任务的仓库，防止任务执行期间因筛选/折叠卸载丢失轮询与提示
+   */
+  const handleRepoSyncActiveChange = useCallback((repoId: string, active: boolean) => {
+    setActiveSyncRepoIds((prev) => {
+      const has = prev.has(repoId);
+      if (active === has) return prev;
+      const next = new Set(prev);
+      if (active) next.add(repoId);
+      else next.delete(repoId);
+      return next;
+    });
+  }, []);
 
   const triggerForceRefresh = useCallback(() => {
     forceNextRef.current = true;
@@ -184,6 +290,7 @@ export function SourceControlPanel({
   // 单按钮切换全部展开 / 全部收起
   const handleToggleExpandAll = useCallback(() => {
     if (hasAnyExpanded) {
+      setRetentionState({ retained: {}, pendingClear: {} });
       if (isMultiRepo) {
         const allIds = repos.map((r) => r.repoId);
         setState({
@@ -215,6 +322,16 @@ export function SourceControlPanel({
   const toggleCollapseRepo = (repo: RepoSnapshot) => {
     const currentlyExpanded = isRepoExpanded(repo);
     if (currentlyExpanded) {
+      setRetentionState((prev) => {
+        if (!(repo.repoId in prev.retained) && !(repo.repoId in prev.pendingClear)) {
+          return prev;
+        }
+        const nextRetained = { ...prev.retained };
+        const nextPending = { ...prev.pendingClear };
+        delete nextRetained[repo.repoId];
+        delete nextPending[repo.repoId];
+        return { retained: nextRetained, pendingClear: nextPending };
+      });
       const nextCollapsed = collapsedSet.has(repo.repoId)
         ? state.collapsedRepoIds
         : [...state.collapsedRepoIds, repo.repoId];
@@ -222,7 +339,7 @@ export function SourceControlPanel({
     } else {
       const nextCollapsed = state.collapsedRepoIds.filter((id) => id !== repo.repoId);
       const nextPinned =
-        isRepoDirty(repo) || pinnedSet.has(repo.repoId)
+        isRepoActionable(repo, retainedCommits, activeSyncRepoIds) || pinnedSet.has(repo.repoId)
           ? state.pinnedRepoIds
           : [...state.pinnedRepoIds, repo.repoId];
       setState({ ...state, collapsedRepoIds: nextCollapsed, pinnedRepoIds: nextPinned });
@@ -359,7 +476,7 @@ export function SourceControlPanel({
                   style={[ui.fontStyle, { color: c.foreground, fontSize: ui.badge }, webNoSelect()]}
                 >
                   {state.onlyDirty
-                    ? t("sc.filterDirty", { count: dirtyRepos.length })
+                    ? t("sc.filterDirty", { count: actionableRepos.length })
                     : t("sc.filterAll", { count: repos.length })}
                 </Text>
               </Pressable>
@@ -495,8 +612,15 @@ export function SourceControlPanel({
                 onOpenDiff={handleOpenDiff}
                 onOpenPreview={handleOpenPreview}
                 openFileTarget={openFileTarget}
+                enableSmartCommit={enableSmartCommit}
+                onEnableSmartCommit={saveEnableSmartCommit}
                 onOpenInPaseo={handleOpenInPaseo}
                 onRequestConfirm={setConfirmDialog}
+                onRequestSmartCommit={setSmartCommitDialog}
+                onRequestRemotePicker={setRemotePickerDialog}
+                onCommitted={handleRepoCommitted}
+                onRemoteSynced={handleRepoRemoteSynced}
+                onSyncActiveChange={handleRepoSyncActiveChange}
               />
             ))
           )}
@@ -507,6 +631,20 @@ export function SourceControlPanel({
       <ConfirmModal
         dialog={confirmDialog}
         onClose={() => setConfirmDialog(null)}
+        theme={theme}
+      />
+
+      {/* Smart Commit 确认弹窗（无已暂存更改时提供取消 / 始终 / 暂存全部并提交） */}
+      <SmartCommitModal
+        dialog={smartCommitDialog}
+        onClose={() => setSmartCommitDialog(null)}
+        theme={theme}
+      />
+
+      {/* 多远程仓库选择弹窗（发布分支或提交并推送前选择目标 remote） */}
+      <RemotePickerModal
+        dialog={remotePickerDialog}
+        onClose={() => setRemotePickerDialog(null)}
         theme={theme}
       />
     </View>

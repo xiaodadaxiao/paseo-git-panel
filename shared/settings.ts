@@ -12,6 +12,8 @@ export const appearanceSettingsSchema = z.object({
   autoOpenInExplorer: z.boolean().default(false),
   /** 是否自动关闭工作区 Explorer 栏中 Paseo 原生的「更改」面板（默认关闭） */
   autoCloseNativeChanges: z.boolean().default(false),
+  /** 是否启用智能提交（无已暂存更改时允许主按钮直接暂存全部更改并提交，默认关闭） */
+  enableSmartCommit: z.boolean().default(false),
   /** 面板与代码编辑器底色主题（默认跟随当前 Paseo 主题） */
   surfaceTheme: surfaceThemeSchema.default("follow-paseo"),
   /** 代码语法高亮主题（默认按底色主题自动匹配，并随 Paseo 明暗切换） */
@@ -36,6 +38,7 @@ export const DEFAULT_APPEARANCE_SETTINGS: AppearanceSettingsValues = {
   openFileTarget: "paseo",
   autoOpenInExplorer: false,
   autoCloseNativeChanges: false,
+  enableSmartCommit: false,
   surfaceTheme: "follow-paseo",
   syntaxTheme: "auto",
   uiFontFamily: "",

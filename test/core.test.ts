@@ -18,6 +18,17 @@ import {
 import { buildMarksByLine, mergeSyntaxAndDiffMarks } from "../client/diff/mergeSpans";
 import { buildSplitRows, buildUnifiedRows, findNearestRightLine } from "../client/diff/rows";
 import {
+  canCommitAndPush,
+  canPublishBranch,
+  computeVisibleRepos,
+  isRepoExpandedInList,
+  pruneRetainedCommits,
+  reconcileRetainedCommitsAfterSnapshot,
+  resolveCommitTriggerStrategy,
+  resolvePrimaryRepoAction,
+  resolvePublishTarget,
+} from "../client/git/actionButton";
+import {
   buildFileTree,
   flattenFileTree,
   getBaseName,
@@ -53,6 +64,7 @@ import {
   handleDiscardPreview,
   handleStage,
   handleSyncStart,
+  handleSyncStatus,
 } from "../server/git/actions";
 import { enqueueGitWrite } from "../server/git/exec";
 import {
@@ -61,8 +73,13 @@ import {
   isSameOrChildPath,
   isStrictlyInsidePath,
 } from "../server/git/repos";
-import { clearSchedulerCaches, handleWorkspaceSnapshot } from "../server/git/scheduler";
-import { parsePorcelainV2 } from "../server/git/status";
+import {
+  clearSchedulerCaches,
+  createRepoStatusScheduler,
+  handleWorkspaceSnapshot,
+} from "../server/git/scheduler";
+import { parsePorcelainV2, type RepoStatusResult } from "../server/git/status";
+import type { RepoSnapshot } from "../shared/contracts";
 import { clearWorkspaceCaches } from "../server/git/workspace";
 import { disposeHighlighter, handleHighlightChunk, registerHighlightSource } from "../server/highlight/shiki";
 import { resolveSyntaxTheme } from "../shared/contracts";
@@ -1146,10 +1163,11 @@ describe("client/workspaceAutoLayout 工作区自动布局", () => {
     return { map, storage };
   }
 
-  it("自动布局开关在设置 Schema 中应默认关闭", () => {
+  it("自动布局开关与智能提交开关在设置 Schema 中应默认关闭且兼容旧配置", () => {
     const parsed = appearanceSettingsSchema.parse({});
     assert.equal(parsed.autoOpenInExplorer, false);
     assert.equal(parsed.autoCloseNativeChanges, false);
+    assert.equal(parsed.enableSmartCommit, false);
   });
 
   it("Explorer 可见且停留在原生更改面板时应先打开 Git 面板并异步结算关闭 paseo/changes（不重复发 close）", async () => {
@@ -1688,6 +1706,765 @@ describe("client/workspaceAutoLayout 工作区自动布局", () => {
       assert.equal(unhandled, false);
     } finally {
       process.off("unhandledRejection", onUnhandled);
+    }
+  });
+});
+
+describe("对齐 VS Code：主按钮状态机、发布分支、多仓保留与调度器竞态", () => {
+  /** 构造用于测试主按钮与多仓可见性的标准 RepoSnapshot 夹具 */
+  function makeRepoSnapshot(overrides: Partial<RepoSnapshot> = {}): RepoSnapshot {
+    return {
+      repoId: ".",
+      name: "demo",
+      relativeRoot: "",
+      isParent: false,
+      branch: "main",
+      head: "1111111111111111111111111111111111111111",
+      upstream: "origin/main",
+      upstreamGone: false,
+      upstreamTarget: null,
+      remotes: ["origin"],
+      ahead: 0,
+      behind: 0,
+      operation: null,
+      rebaseMessage: null,
+      conflicts: [],
+      staged: [],
+      changes: [],
+      incomplete: false,
+      stale: false,
+      failed: null,
+      updatedAt: 1_000,
+      ...overrides,
+    };
+  }
+
+  /** 轮询等待异步远程同步任务完成 */
+  async function waitSyncJobDone(jobId: string) {
+    for (let i = 0; i < 80; i++) {
+      const st = await handleSyncStatus({ jobId });
+      if (st.status === "succeeded" || st.status === "failed") {
+        return st;
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    throw new Error(`Sync job timed out: ${jobId}`);
+  }
+
+  it("主按钮矩阵与快捷键策略应覆盖未暂存、部分提交、发布分支、同步差额与特殊操作态", () => {
+    // 1. 纯未暂存且无远程差额：Smart Commit 关走兜底提交+确认，开直接自动暂存提交
+    const unstagedOnly = makeRepoSnapshot({ changes: [{ path: "a.ts", status: "M" }] });
+    const actOff = resolvePrimaryRepoAction(unstagedOnly, 1, false);
+    assert.equal(actOff.kind, "commit");
+    assert.equal(actOff.stageAll, false);
+    assert.equal(actOff.needsSmartCommitConfirm, true);
+    const actOn = resolvePrimaryRepoAction(unstagedOnly, 1, true);
+    assert.equal(actOn.kind, "commit");
+    assert.equal(actOn.stageAll, true);
+    assert.equal(actOn.needsSmartCommitConfirm, false);
+
+    // 2. 部分提交后（staged=0, changes=1, ahead=1）：Smart Commit 关切为同步更改，开仍保持提交
+    const partialAhead = makeRepoSnapshot({ changes: [{ path: "b.ts", status: "M" }], ahead: 1 });
+    const syncAct = resolvePrimaryRepoAction(partialAhead, 1, false);
+    assert.equal(syncAct.kind, "sync");
+    assert.equal(syncAct.syncCountHint, "1↑");
+    assert.equal(resolvePrimaryRepoAction(partialAhead, 1, true).kind, "commit");
+    // 快捷键策略绝不误触发远程同步，固定走提交/Smart Commit 确认
+    assert.deepEqual(resolveCommitTriggerStrategy(partialAhead, 1, false), { mode: "confirm-smart-commit" });
+    assert.deepEqual(resolveCommitTriggerStrategy(partialAhead, 1, true), { mode: "commit", stageAll: true });
+
+    // 3. 新建无上游分支（staged=0, changes=1）：Smart Commit 关切为发布分支，快捷键仍走提交确认
+    const unpublished = makeRepoSnapshot({
+      branch: "feat/push",
+      upstream: null,
+      changes: [{ path: "c.ts", status: "?" }],
+      remotes: ["origin"],
+    });
+    const pubAct = resolvePrimaryRepoAction(unpublished, 1, false);
+    assert.equal(pubAct.kind, "publish");
+    assert.equal(pubAct.publishTarget?.remote, "origin");
+    assert.equal(pubAct.publishTarget?.targetBranch, "feat/push");
+    assert.equal(pubAct.publishTarget?.needsRemotePicker, false);
+    assert.deepEqual(resolveCommitTriggerStrategy(unpublished, 1, false), { mode: "confirm-smart-commit" });
+
+    // 4. 无 remote / 无 HEAD / detached HEAD
+    const noRemote = makeRepoSnapshot({ upstream: null, remotes: [] });
+    assert.equal(canPublishBranch(noRemote), false);
+    assert.equal(resolvePrimaryRepoAction(noRemote, 0, false).kind, "commit");
+    assert.equal(canCommitAndPush(noRemote, 1), false);
+
+    const noHead = makeRepoSnapshot({
+      head: null,
+      upstream: null,
+      remotes: ["origin"],
+      changes: [{ path: "init.ts", status: "?" }],
+    });
+    assert.equal(canPublishBranch(noHead), false);
+    assert.equal(canCommitAndPush(noHead, 1), true);
+    assert.equal(resolvePrimaryRepoAction(noHead, 1, false).kind, "commit");
+
+    const detached = makeRepoSnapshot({ branch: null, upstream: null, ahead: 2, remotes: ["origin"] });
+    assert.equal(canPublishBranch(detached), false);
+    assert.equal(canCommitAndPush(detached, 1), false);
+    assert.equal(resolvePrimaryRepoAction(detached, 0, false).kind, "commit");
+
+    // 5. 冲突 / Merge / Rebase 态
+    const conflictRepo = makeRepoSnapshot({
+      conflicts: [{ path: "x.ts", status: "U", conflict: "UU" }],
+      ahead: 1,
+    });
+    assert.equal(resolvePrimaryRepoAction(conflictRepo, 0, false).kind, "commit");
+    assert.equal(canCommitAndPush(conflictRepo, 0), false);
+
+    const mergeRepo = makeRepoSnapshot({ operation: "merge", ahead: 1 });
+    const mergeAct = resolvePrimaryRepoAction(mergeRepo, 0, true);
+    assert.equal(mergeAct.kind, "commit");
+    assert.equal(mergeAct.stageAll, false);
+    assert.equal(canCommitAndPush(mergeRepo, 0), true);
+
+    const rebaseRepo = makeRepoSnapshot({ operation: "rebase", ahead: 1 });
+    assert.equal(resolvePrimaryRepoAction(rebaseRepo, 0, false).kind, "continue-rebase");
+    assert.deepEqual(resolveCommitTriggerStrategy(rebaseRepo, 0, false), { mode: "continue-rebase" });
+
+    // 6. 仅落后与双向同步差额
+    const behindOnly = makeRepoSnapshot({ ahead: 0, behind: 3 });
+    assert.equal(resolvePrimaryRepoAction(behindOnly, 0, false).kind, "sync");
+    assert.equal(resolvePrimaryRepoAction(behindOnly, 0, false).syncCountHint, "3↓");
+
+    const bothWays = makeRepoSnapshot({ ahead: 2, behind: 1 });
+    assert.equal(resolvePrimaryRepoAction(bothWays, 0, false).kind, "sync");
+    assert.equal(resolvePrimaryRepoAction(bothWays, 0, false).syncCountHint, "1↓ 2↑");
+
+    // 7. 多 remote 与异名上游缺失（upstreamGone）目标解析
+    const multiRemote = makeRepoSnapshot({ branch: "feat/m", upstream: null, remotes: ["origin", "upstream"] });
+    const multiTarget = resolvePublishTarget(multiRemote);
+    assert.equal(multiTarget?.needsRemotePicker, true);
+    assert.equal(multiTarget?.remote, null);
+
+    const renamedGone = makeRepoSnapshot({
+      branch: "feature",
+      upstream: "origin/release",
+      upstreamGone: true,
+      upstreamTarget: { remote: "origin", branch: "release" },
+      remotes: ["origin", "upstream"],
+    });
+    const renamedTarget = resolvePublishTarget(renamedGone);
+    assert.equal(renamedTarget?.needsRemotePicker, false);
+    assert.equal(renamedTarget?.remote, "origin");
+    assert.equal(renamedTarget?.targetBranch, "release");
+    assert.equal(renamedTarget?.isRenamedUpstream, true);
+
+    // 8. 非 refs/heads/* 的特殊上游配置（upstreamGone=true 且 upstreamTarget=null）禁止自动发布
+    const specialRefGone = makeRepoSnapshot({
+      branch: "pr-review",
+      upstream: null,
+      upstreamGone: true,
+      upstreamTarget: null,
+      remotes: ["origin"],
+    });
+    assert.equal(resolvePublishTarget(specialRefGone), null);
+    assert.equal(canPublishBranch(specialRefGone), false);
+    assert.equal(canCommitAndPush(specialRefGone, 1), false);
+
+    // 9. 原上游 remote 已缺失（upstreamGone=true 且 upstreamTarget.remote 不在 remotes 中）禁止回退到其他远端
+    const missingRemoteGone = makeRepoSnapshot({
+      branch: "feature",
+      upstream: null,
+      upstreamGone: true,
+      upstreamTarget: { remote: "not-listed", branch: "release" },
+      remotes: ["origin"],
+    });
+    assert.equal(resolvePublishTarget(missingRemoteGone), null);
+    assert.equal(canPublishBranch(missingRemoteGone), false);
+    assert.equal(canCommitAndPush(missingRemoteGone, 1), false);
+  });
+
+  it("多仓可见性与临时保留态应保留待同步、刚提交与活跃同步仓，且在失败/过期快照下不误清保留态", () => {
+    const dirtyRepo = makeRepoSnapshot({ repoId: "a", name: "a", changes: [{ path: "x.ts", status: "M" }] });
+    const aheadRepo = makeRepoSnapshot({ repoId: "b", name: "b", ahead: 1 });
+    const newBranchRepo = makeRepoSnapshot({ repoId: "c", name: "c", branch: "feat/new", upstream: null });
+    const cleanRepo = makeRepoSnapshot({ repoId: "d", name: "d" });
+
+    const retained = { c: { branch: "feat/new" } };
+    const visible = computeVisibleRepos([dirtyRepo, aheadRepo, newBranchRepo, cleanRepo], true, retained);
+    assert.deepEqual(
+      visible.map((r) => r.repoId),
+      ["a", "b", "c"],
+    );
+
+    const emptySet = new Set<string>();
+    assert.equal(isRepoExpandedInList(aheadRepo, true, emptySet, emptySet, retained), true);
+    assert.equal(isRepoExpandedInList(newBranchRepo, true, emptySet, emptySet, retained), true);
+    assert.equal(isRepoExpandedInList(cleanRepo, true, emptySet, emptySet, retained), false);
+    assert.equal(isRepoExpandedInList(aheadRepo, true, new Set(["b"]), emptySet, retained), false);
+
+    // 读取失败或过期快照（branch=null, failed!=null 或 stale=true）不得误清提交保留态，恢复后继续保留
+    const failedSnap = makeRepoSnapshot({
+      repoId: "c",
+      name: "c",
+      branch: null,
+      upstream: null,
+      remotes: [],
+      failed: "git status timed out",
+    });
+    assert.deepEqual(pruneRetainedCommits(retained, [dirtyRepo, failedSnap]), retained);
+    const staleSnap = makeRepoSnapshot({ repoId: "c", name: "c", branch: "other", stale: true });
+    assert.deepEqual(pruneRetainedCommits(retained, [dirtyRepo, staleSnap]), retained);
+    assert.deepEqual(pruneRetainedCommits(retained, [dirtyRepo, newBranchRepo]), retained);
+
+    // 活跃同步任务期间即使无保留态也保持在可见列表中防止卸载丢失轮询
+    const activeSync = new Set<string>(["c"]);
+    const visibleDuringSync = computeVisibleRepos([dirtyRepo, newBranchRepo, cleanRepo], true, {}, activeSync);
+    assert.deepEqual(
+      visibleDuringSync.map((r) => r.repoId),
+      ["a", "c"],
+    );
+
+    // 同步后收敛测试：连续失败/过期快照期间始终保持待核验与保留态，直到收到首个有效快照一并清理无残留
+    let state: ReturnType<typeof reconcileRetainedCommitsAfterSnapshot> = {
+      retained: { c: { branch: "feat/new" } },
+      pendingClear: { c: { syncedSeq: 10 } },
+    };
+    state = reconcileRetainedCommitsAfterSnapshot(state.retained, state.pendingClear, [dirtyRepo, failedSnap], 11);
+    assert.deepEqual(state.retained, { c: { branch: "feat/new" } });
+    assert.deepEqual(state.pendingClear, { c: { syncedSeq: 10 } });
+
+    state = reconcileRetainedCommitsAfterSnapshot(state.retained, state.pendingClear, [dirtyRepo, staleSnap], 12);
+    assert.deepEqual(state.retained, { c: { branch: "feat/new" } });
+    assert.deepEqual(state.pendingClear, { c: { syncedSeq: 10 } });
+
+    // 首个有效快照到达（即使受限 refspec 发布后仍呈 upstreamGone），同步释放保留态与待核验记录，不产生永久残留
+    const postNarrowPublishSnap = makeRepoSnapshot({
+      repoId: "c",
+      name: "c",
+      branch: "feat/new",
+      upstream: null,
+      upstreamGone: true,
+      upstreamTarget: { remote: "origin", branch: "feat/new" },
+    });
+    state = reconcileRetainedCommitsAfterSnapshot(
+      state.retained,
+      state.pendingClear,
+      [dirtyRepo, postNarrowPublishSnap],
+      13,
+    );
+    assert.deepEqual(state.retained, {});
+    assert.deepEqual(state.pendingClear, {});
+
+    // 真实切分支或仓库移除后自动清理临时保留态
+    const switched = makeRepoSnapshot({ repoId: "c", name: "c", branch: "main", upstream: "origin/main" });
+    assert.deepEqual(pruneRetainedCommits(retained, [dirtyRepo, switched]), {});
+    assert.deepEqual(pruneRetainedCommits(retained, [dirtyRepo]), {});
+
+    // 全仓干净且无保留态时退回展示全部仓库
+    const allClean = computeVisibleRepos([cleanRepo, makeRepoSnapshot({ repoId: "e", name: "e" })], true, {});
+    assert.deepEqual(
+      allClean.map((r) => r.repoId),
+      ["d", "e"],
+    );
+  });
+
+  it("parsePorcelainV2 与发布分支 RPC 应支持单/多 remote、异名上游缺失恢复、防切分支误推与空消息零暂存副作用", async () => {
+    // 1. parsePorcelainV2 正确识别 upstreamGone
+    const goneOut = [
+      "# branch.oid 0123456789abcdef0123456789abcdef01234567",
+      "# branch.head feature",
+      "# branch.upstream origin/release",
+      "",
+    ].join("\0");
+    const parsedGone = parsePorcelainV2(goneOut);
+    assert.equal(parsedGone.upstream, "origin/release");
+    assert.equal(parsedGone.upstreamGone, true);
+
+    const normalOut = [
+      "# branch.oid 0123456789abcdef0123456789abcdef01234567",
+      "# branch.head main",
+      "# branch.upstream origin/main",
+      "# branch.ab +1 -0",
+      "",
+    ].join("\0");
+    assert.equal(parsePorcelainV2(normalOut).upstreamGone, false);
+
+    const base = mkdtempSync(join(tmpdir(), "paseo-git-panel-publish-"));
+    try {
+      const originBare = join(base, "origin.git");
+      const upstreamBare = join(base, "upstream.git");
+      const workRepo = join(base, "work");
+      mkdirSync(originBare, { recursive: true });
+      mkdirSync(upstreamBare, { recursive: true });
+      mkdirSync(workRepo, { recursive: true });
+
+      execFileSync("git", ["init", "--bare", "-q"], { cwd: originBare });
+      execFileSync("git", ["init", "--bare", "-q"], { cwd: upstreamBare });
+      initGitRepoWithUser(workRepo);
+      execFileSync("git", ["checkout", "-b", "main", "-q"], { cwd: workRepo });
+      execFileSync("git", ["remote", "add", "origin", originBare], { cwd: workRepo });
+      writeFileSync(join(workRepo, "app.ts"), "export const v = 1;\n");
+
+      const ctx = createMockContext({ wsPub: workRepo });
+
+      // 2. 空消息 + stageAll=true 不应产生暂存副作用
+      const emptyCommitRes = await handleCommit(
+        { workspaceId: "wsPub", repoId: ".", message: "   ", amend: false, stageAll: true },
+        ctx,
+      );
+      assert.equal(emptyCommitRes.ok, false);
+      assert.equal(emptyCommitRes.errorCode, "empty_message");
+      assert.equal(emptyCommitRes.stagedApplied, false);
+      const stagedAfterEmpty = execFileSync("git", ["diff", "--cached", "--name-only"], {
+        cwd: workRepo,
+        encoding: "utf8",
+      }).trim();
+      assert.equal(stagedAfterEmpty, "");
+
+      // 3. 首次提交并单 remote 发布分支
+      const initCommit = await handleCommit(
+        { workspaceId: "wsPub", repoId: ".", message: "init", amend: false, stageAll: true },
+        ctx,
+      );
+      assert.equal(initCommit.ok, true);
+
+      const pubJob1 = await handleSyncStart(
+        {
+          workspaceId: "wsPub",
+          repoId: ".",
+          action: "publish",
+          expectedBranch: "main",
+          requestId: "pub-single-1",
+        },
+        ctx,
+      );
+      const res1 = await waitSyncJobDone(pubJob1.jobId);
+      assert.equal(res1.status, "succeeded", res1.error ?? "");
+      const snapAfterPub1 = await handleWorkspaceSnapshot({ workspaceId: "wsPub", forceRefresh: true }, ctx);
+      assert.equal(snapAfterPub1.repos[0].upstream, "origin/main");
+      assert.equal(snapAfterPub1.repos[0].upstreamGone, false);
+      assert.deepEqual(snapAfterPub1.repos[0].remotes, ["origin"]);
+
+      // 4. 多 remote 下新分支发布：未指定 remote 报错、非法 remote 报错、指定合法 remote 成功
+      execFileSync("git", ["remote", "add", "upstream", upstreamBare], { cwd: workRepo });
+      execFileSync("git", ["checkout", "-b", "feat/multi", "-q"], { cwd: workRepo });
+      writeFileSync(join(workRepo, "app.ts"), "export const v = 2;\n");
+      execFileSync("git", ["commit", "-am", "feat multi"], { cwd: workRepo });
+
+      const missingRemoteJob = await handleSyncStart(
+        { workspaceId: "wsPub", repoId: ".", action: "publish", expectedBranch: "feat/multi", requestId: "pub-multi-none" },
+        ctx,
+      );
+      const missingRemoteRes = await waitSyncJobDone(missingRemoteJob.jobId);
+      assert.equal(missingRemoteRes.status, "failed");
+      assert.match(missingRemoteRes.error ?? "", /Multiple Git remotes/);
+
+      const invalidRemoteJob = await handleSyncStart(
+        {
+          workspaceId: "wsPub",
+          repoId: ".",
+          action: "publish",
+          remote: "--evil",
+          expectedBranch: "feat/multi",
+          requestId: "pub-multi-bad",
+        },
+        ctx,
+      );
+      const invalidRemoteRes = await waitSyncJobDone(invalidRemoteJob.jobId);
+      assert.equal(invalidRemoteRes.status, "failed");
+      assert.match(invalidRemoteRes.error ?? "", /does not exist/);
+
+      // 期望分支与当前分支不一致时拒绝发布（防弹窗期间切分支误推）
+      const mismatchBranchJob = await handleSyncStart(
+        {
+          workspaceId: "wsPub",
+          repoId: ".",
+          action: "publish",
+          remote: "upstream",
+          expectedBranch: "main",
+          requestId: "pub-branch-mismatch",
+        },
+        ctx,
+      );
+      const mismatchBranchRes = await waitSyncJobDone(mismatchBranchJob.jobId);
+      assert.equal(mismatchBranchRes.status, "failed");
+      assert.match(mismatchBranchRes.error ?? "", /Active branch changed/);
+
+      const validMultiJob = await handleSyncStart(
+        {
+          workspaceId: "wsPub",
+          repoId: ".",
+          action: "publish",
+          remote: "upstream",
+          expectedBranch: "feat/multi",
+          requestId: "pub-multi-ok",
+        },
+        ctx,
+      );
+      const validMultiRes = await waitSyncJobDone(validMultiJob.jobId);
+      assert.equal(validMultiRes.status, "succeeded", validMultiRes.error ?? "");
+      const upstreamHeads = execFileSync("git", ["branch", "--list"], { cwd: upstreamBare, encoding: "utf8" });
+      assert.ok(upstreamHeads.includes("feat/multi"));
+
+      // 5. 异名上游且远端分支被删+prune（upstreamGone=true）：保留原目标 origin/release，绝不误建 origin/local-alias
+      execFileSync("git", ["checkout", "-b", "local-alias", "-q"], { cwd: workRepo });
+      execFileSync("git", ["push", "-u", "origin", "refs/heads/local-alias:refs/heads/release"], { cwd: workRepo });
+      execFileSync("git", ["update-ref", "-d", "refs/heads/release"], { cwd: originBare });
+      execFileSync("git", ["fetch", "--prune", "origin"], { cwd: workRepo });
+
+      const snapGone = await handleWorkspaceSnapshot({ workspaceId: "wsPub", forceRefresh: true }, ctx);
+      assert.equal(snapGone.repos[0].upstream, "origin/release");
+      assert.equal(snapGone.repos[0].upstreamGone, true);
+      assert.deepEqual(snapGone.repos[0].upstreamTarget, { remote: "origin", branch: "release" });
+
+      const republishGoneJob = await handleSyncStart(
+        {
+          workspaceId: "wsPub",
+          repoId: ".",
+          action: "publish",
+          remote: "origin",
+          expectedBranch: "local-alias",
+          targetBranch: "release",
+          requestId: "pub-renamed-gone",
+        },
+        ctx,
+      );
+      const republishGoneRes = await waitSyncJobDone(republishGoneJob.jobId);
+      assert.equal(republishGoneRes.status, "succeeded", republishGoneRes.error ?? "");
+      const originRefs = execFileSync("git", ["for-each-ref", "--format=%(refname:short)", "refs/heads"], {
+        cwd: originBare,
+        encoding: "utf8",
+      })
+        .trim()
+        .split(/\r?\n/);
+      assert.ok(originRefs.includes("release"));
+      assert.equal(originRefs.includes("local-alias"), false);
+
+      // 6. 弹窗期间切分支与并发手动暂存防护：绝不在错误分支提交，也不把无关未暂存文件一起暂存
+      writeFileSync(join(workRepo, "b.ts"), "export const b = 1;\n");
+      const headBeforeMismatch = execFileSync("git", ["rev-parse", "HEAD"], { cwd: workRepo, encoding: "utf8" }).trim();
+      const wrongBranchCommit = await handleCommit(
+        {
+          workspaceId: "wsPub",
+          repoId: ".",
+          message: "should abort on branch switch",
+          amend: false,
+          stageAll: true,
+          stageAllIfEmptyOnly: true,
+          expectedBranch: "main",
+        },
+        ctx,
+      );
+      assert.equal(wrongBranchCommit.ok, false);
+      assert.equal(wrongBranchCommit.errorCode, "branch_changed");
+      assert.equal(wrongBranchCommit.stagedApplied, false);
+      assert.equal(
+        execFileSync("git", ["rev-parse", "HEAD"], { cwd: workRepo, encoding: "utf8" }).trim(),
+        headBeforeMismatch,
+      );
+      assert.equal(
+        execFileSync("git", ["diff", "--cached", "--name-only"], { cwd: workRepo, encoding: "utf8" }).trim(),
+        "",
+      );
+
+      // 模拟确认期间外部已暂存 b.ts，而 worktree 仍有未暂存的 c.ts：Smart Commit 拒绝自动暂存 c.ts
+      writeFileSync(join(workRepo, "c.ts"), "export const c = 1;\n");
+      execFileSync("git", ["add", "b.ts"], { cwd: workRepo });
+      const stagedChangedCommit = await handleCommit(
+        {
+          workspaceId: "wsPub",
+          repoId: ".",
+          message: "smart commit after external stage",
+          amend: false,
+          stageAll: true,
+          stageAllIfEmptyOnly: true,
+          expectedBranch: "local-alias",
+        },
+        ctx,
+      );
+      assert.equal(stagedChangedCommit.ok, false);
+      assert.equal(stagedChangedCommit.errorCode, "staged_changed");
+      assert.equal(stagedChangedCommit.stagedApplied, false);
+      const cachedFiles = execFileSync("git", ["diff", "--cached", "--name-only"], {
+        cwd: workRepo,
+        encoding: "utf8",
+      })
+        .trim()
+        .split(/\r?\n/);
+      assert.deepEqual(cachedFiles, ["b.ts"]);
+      // 清理工作树供后续受限 refspec 测试使用
+      execFileSync("git", ["reset", "HEAD", "--", "b.ts"], { cwd: workRepo });
+      rmSync(join(workRepo, "b.ts"));
+      rmSync(join(workRepo, "c.ts"));
+
+      // 7. 受限 fetch refspec 下（git status 不输出 branch.upstream）：仍识别原异名上游 origin/release-narrow，不静默改绑
+      execFileSync("git", ["checkout", "-b", "local-narrow", "-q"], { cwd: workRepo });
+      execFileSync("git", ["config", "remote.origin.fetch", "+refs/heads/only-main:refs/remotes/origin/only-main"], {
+        cwd: workRepo,
+      });
+      execFileSync("git", ["config", "branch.local-narrow.remote", "origin"], { cwd: workRepo });
+      execFileSync("git", ["config", "branch.local-narrow.merge", "refs/heads/release-narrow"], { cwd: workRepo });
+
+      const snapNarrow = await handleWorkspaceSnapshot({ workspaceId: "wsPub", forceRefresh: true }, ctx);
+      assert.equal(snapNarrow.repos[0].upstream, null);
+      assert.equal(snapNarrow.repos[0].upstreamGone, true);
+      assert.deepEqual(snapNarrow.repos[0].upstreamTarget, { remote: "origin", branch: "release-narrow" });
+      assert.deepEqual(resolvePublishTarget(snapNarrow.repos[0]), {
+        needsRemotePicker: false,
+        remote: "origin",
+        targetBranch: "release-narrow",
+        isRenamedUpstream: true,
+      });
+
+      const pubNarrowJob = await handleSyncStart(
+        {
+          workspaceId: "wsPub",
+          repoId: ".",
+          action: "publish",
+          remote: "origin",
+          expectedBranch: "local-narrow",
+          targetBranch: "release-narrow",
+          requestId: "pub-narrow-refspec",
+        },
+        ctx,
+      );
+      const pubNarrowRes = await waitSyncJobDone(pubNarrowJob.jobId);
+      assert.equal(pubNarrowRes.status, "succeeded", pubNarrowRes.error ?? "");
+      const originRefsAfterNarrow = execFileSync("git", ["for-each-ref", "--format=%(refname:short)", "refs/heads"], {
+        cwd: originBare,
+        encoding: "utf8",
+      })
+        .trim()
+        .split(/\r?\n/);
+      assert.ok(originRefsAfterNarrow.includes("release-narrow"));
+      assert.equal(originRefsAfterNarrow.includes("local-narrow"), false);
+      // 受限 fetch refspec 发布后本地仍无法生成对应远程跟踪引用，快照应如实反映 upstreamGone 并保留原目标
+      const snapAfterNarrowPub = await handleWorkspaceSnapshot({ workspaceId: "wsPub", forceRefresh: true }, ctx);
+      assert.equal(snapAfterNarrowPub.repos[0].upstreamGone, true);
+      assert.deepEqual(snapAfterNarrowPub.repos[0].upstreamTarget, { remote: "origin", branch: "release-narrow" });
+
+      // 8. 非 refs/heads/* 的特殊上游配置（如 refs/pull/42/head）：快照禁止自动发布且直接调用 publish 拒绝覆写
+      execFileSync("git", ["checkout", "-b", "special-ref", "-q"], { cwd: workRepo });
+      execFileSync("git", ["config", "branch.special-ref.remote", "origin"], { cwd: workRepo });
+      execFileSync("git", ["config", "branch.special-ref.merge", "refs/pull/42/head"], { cwd: workRepo });
+      const snapSpecial = await handleWorkspaceSnapshot({ workspaceId: "wsPub", forceRefresh: true }, ctx);
+      assert.equal(snapSpecial.repos[0].upstreamGone, true);
+      assert.equal(snapSpecial.repos[0].upstreamTarget, null);
+      assert.equal(canPublishBranch(snapSpecial.repos[0]), false);
+
+      const pubSpecialJob = await handleSyncStart(
+        {
+          workspaceId: "wsPub",
+          repoId: ".",
+          action: "publish",
+          remote: "origin",
+          expectedBranch: "special-ref",
+          requestId: "pub-special-ref",
+        },
+        ctx,
+      );
+      const pubSpecialRes = await waitSyncJobDone(pubSpecialJob.jobId);
+      assert.equal(pubSpecialRes.status, "failed");
+      assert.match(pubSpecialRes.error ?? "", /non-branch upstream ref/);
+
+      // 9. 原上游 remote 缺失（如 branch.*.remote=not-listed，仅剩 origin）：绝不回退推向 origin 或静默改绑
+      execFileSync("git", ["checkout", "-b", "orphan-upstream", "-q"], { cwd: workRepo });
+      execFileSync("git", ["config", "branch.orphan-upstream.remote", "not-listed"], { cwd: workRepo });
+      execFileSync("git", ["config", "branch.orphan-upstream.merge", "refs/heads/release-orphan"], { cwd: workRepo });
+      const snapOrphan = await handleWorkspaceSnapshot({ workspaceId: "wsPub", forceRefresh: true }, ctx);
+      assert.equal(snapOrphan.repos[0].upstreamGone, true);
+      assert.deepEqual(snapOrphan.repos[0].upstreamTarget, { remote: "not-listed", branch: "release-orphan" });
+      assert.equal(resolvePublishTarget(snapOrphan.repos[0]), null);
+      assert.equal(canPublishBranch(snapOrphan.repos[0]), false);
+
+      const pubOrphanJob = await handleSyncStart(
+        {
+          workspaceId: "wsPub",
+          repoId: ".",
+          action: "publish",
+          remote: "origin",
+          expectedBranch: "orphan-upstream",
+          requestId: "pub-orphan-remote",
+        },
+        ctx,
+      );
+      const pubOrphanRes = await waitSyncJobDone(pubOrphanJob.jobId);
+      assert.equal(pubOrphanRes.status, "failed");
+      assert.match(pubOrphanRes.error ?? "", /tracks missing remote "not-listed"/);
+      const originRefsAfterOrphan = execFileSync("git", ["for-each-ref", "--format=%(refname:short)", "refs/heads"], {
+        cwd: originBare,
+        encoding: "utf8",
+      })
+        .trim()
+        .split(/\r?\n/);
+      assert.equal(originRefsAfterOrphan.includes("orphan-upstream"), false);
+      assert.equal(originRefsAfterOrphan.includes("release-orphan"), false);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it("调度器并发刷新在旧读跨越提交、逆序完成、旧读失败与清空缓存时绝不回填过期状态", async () => {
+    const base = mkdtempSync(join(tmpdir(), "paseo-git-panel-sched-race-"));
+    try {
+      initGitRepoWithUser(base);
+      const ctx = createMockContext({ wsRace: base });
+
+      const makeRawStatus = (ahead: number): RepoStatusResult => ({
+        branch: "main",
+        head: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        upstream: "origin/main",
+        upstreamGone: false,
+        ahead,
+        behind: 0,
+        conflicts: [],
+        staged: [],
+        changes: [],
+        operation: null,
+        rebaseMessage: null,
+        incomplete: false,
+      });
+
+      const pendingResolvers: Array<{
+        resolve: (val: { status: RepoStatusResult; remotes: string[]; upstreamTarget: null }) => void;
+        reject: (err: Error) => void;
+      }> = [];
+
+      const waitResolverCount = async (expected: number) => {
+        for (let i = 0; i < 100; i++) {
+          if (pendingResolvers.length >= expected) return;
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        throw new Error(`Timed out waiting for resolver count ${expected}, actual=${pendingResolvers.length}`);
+      };
+
+      const scheduler = createRepoStatusScheduler({
+        readDisplayRepo: () =>
+          new Promise((resolve, reject) => {
+            pendingResolvers.push({ resolve, reject });
+          }),
+      });
+
+      const realBase = await (await import("node:fs/promises")).realpath(base);
+
+      // 1. 旧读启动 -> 提交 markRepoMutated -> 新读启动并先完成（逆序）-> 旧读后完成
+      const oldReq = scheduler.handleWorkspaceSnapshot({ workspaceId: "wsRace" }, ctx);
+      await waitResolverCount(1);
+      assert.equal(pendingResolvers.length, 1);
+
+      scheduler.markRepoMutated(realBase);
+
+      const newReq = scheduler.handleWorkspaceSnapshot({ workspaceId: "wsRace", forceRefresh: true }, ctx);
+      await waitResolverCount(2);
+      assert.equal(pendingResolvers.length, 2);
+
+      // 新读先完成返回 ahead=1
+      pendingResolvers[1].resolve({ status: makeRawStatus(1), remotes: ["origin"], upstreamTarget: null });
+      const newSnap = await newReq;
+      assert.equal(newSnap.repos[0].ahead, 1);
+
+      // 旧读后完成返回旧值 ahead=0，既不能覆写缓存，旧调用方也应拿到最新缓存 ahead=1
+      pendingResolvers[0].resolve({ status: makeRawStatus(0), remotes: ["origin"], upstreamTarget: null });
+      const oldSnap = await oldReq;
+      assert.equal(oldSnap.repos[0].ahead, 1);
+
+      // 后续命中缓存依然保持 ahead=1
+      const cachedSnap = await scheduler.handleWorkspaceSnapshot({ workspaceId: "wsRace" }, ctx);
+      assert.equal(cachedSnap.repos[0].ahead, 1);
+      assert.equal(pendingResolvers.length, 2);
+
+      // 2. 旧读在写操作后抛错，不得把错误写入缓存
+      const errOldReq = scheduler.handleWorkspaceSnapshot({ workspaceId: "wsRace", forceRefresh: true }, ctx);
+      await waitResolverCount(3);
+      assert.equal(pendingResolvers.length, 3);
+      scheduler.markRepoMutated(realBase);
+      const goodNewReq = scheduler.handleWorkspaceSnapshot({ workspaceId: "wsRace", forceRefresh: true }, ctx);
+      await waitResolverCount(4);
+      assert.equal(pendingResolvers.length, 4);
+
+      pendingResolvers[3].resolve({ status: makeRawStatus(2), remotes: ["origin"], upstreamTarget: null });
+      assert.equal((await goodNewReq).repos[0].ahead, 2);
+      pendingResolvers[2].reject(new Error("stale read failed"));
+      assert.equal((await errOldReq).repos[0].ahead, 2);
+      assert.equal((await scheduler.handleWorkspaceSnapshot({ workspaceId: "wsRace" }, ctx)).repos[0].failed, null);
+
+      // 3. clearSchedulerCaches 后旧在途读完成不得回填缓存
+      const preClearReq = scheduler.handleWorkspaceSnapshot({ workspaceId: "wsRace", forceRefresh: true }, ctx);
+      await waitResolverCount(5);
+      assert.equal(pendingResolvers.length, 5);
+      scheduler.clearSchedulerCaches();
+      pendingResolvers[4].resolve({ status: makeRawStatus(99), remotes: ["origin"], upstreamTarget: null });
+      await preClearReq;
+
+      const postClearReq = scheduler.handleWorkspaceSnapshot({ workspaceId: "wsRace" }, ctx);
+      await waitResolverCount(6);
+      assert.equal(pendingResolvers.length, 6);
+      pendingResolvers[5].resolve({ status: makeRawStatus(0), remotes: ["origin"], upstreamTarget: null });
+      assert.equal((await postClearReq).repos[0].ahead, 0);
+
+      // 4. 连续两次写入跨越同一读取重试（V0 -> V1 -> V2），旧请求自动追平到 V2 且非 stale
+      const burstReq = scheduler.handleWorkspaceSnapshot({ workspaceId: "wsRace", forceRefresh: true }, ctx);
+      await waitResolverCount(7);
+      scheduler.markRepoMutated(realBase); // V1
+      pendingResolvers[6].resolve({ status: makeRawStatus(0), remotes: ["origin"], upstreamTarget: null });
+      await waitResolverCount(8);
+      scheduler.markRepoMutated(realBase); // V2
+      pendingResolvers[7].resolve({ status: makeRawStatus(1), remotes: ["origin"], upstreamTarget: null });
+      await waitResolverCount(9);
+      pendingResolvers[8].resolve({ status: makeRawStatus(2), remotes: ["origin"], upstreamTarget: null });
+      const burstSnap = await burstReq;
+      assert.equal(burstSnap.repos[0].ahead, 2);
+      assert.equal(burstSnap.repos[0].stale, false);
+
+      // 5. 多仓聚合期间 A 仓已读完、B 仓未完成时 A 仓发生提交，聚合结束前自动补刷 A 仓返回最新结果
+      const multiBase = mkdtempSync(join(tmpdir(), "paseo-git-panel-sched-multi-"));
+      try {
+        const repoA = join(multiBase, "repo-a");
+        const repoB = join(multiBase, "repo-b");
+        mkdirSync(repoA, { recursive: true });
+        mkdirSync(repoB, { recursive: true });
+        initGitRepoWithUser(repoA);
+        initGitRepoWithUser(repoB);
+        const realA = await (await import("node:fs/promises")).realpath(repoA);
+        const multiCtx = createMockContext({ wsMultiRace: multiBase });
+
+        let aReadCount = 0;
+        let resolveB!: (val: { status: RepoStatusResult; remotes: string[]; upstreamTarget: null }) => void;
+        let bStarted = false;
+        const multiScheduler = createRepoStatusScheduler({
+          readDisplayRepo: (repo) => {
+            if (repo.repoId === "repo-a") {
+              aReadCount += 1;
+              return Promise.resolve({
+                status: makeRawStatus(aReadCount === 1 ? 0 : 3),
+                remotes: ["origin"],
+                upstreamTarget: null,
+              });
+            }
+            bStarted = true;
+            return new Promise((resolve) => {
+              resolveB = resolve;
+            });
+          },
+        });
+
+        const multiReq = multiScheduler.handleWorkspaceSnapshot({ workspaceId: "wsMultiRace" }, multiCtx);
+        for (let i = 0; i < 100 && !bStarted; i++) {
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        assert.equal(bStarted, true);
+        assert.equal(aReadCount, 1);
+
+        // B 仓尚在读取时，A 仓发生写入
+        multiScheduler.markRepoMutated(realA);
+        resolveB({ status: makeRawStatus(0), remotes: ["origin"], upstreamTarget: null });
+
+        const multiSnap = await multiReq;
+        const snapA = multiSnap.repos.find((r) => r.repoId === "repo-a");
+        assert.equal(aReadCount, 2);
+        assert.equal(snapA?.ahead, 3);
+        assert.equal(snapA?.stale, false);
+      } finally {
+        rmSync(multiBase, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(base, { recursive: true, force: true });
     }
   });
 });

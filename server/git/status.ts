@@ -52,6 +52,8 @@ export interface ParsedGitStatus {
   head: string | null;
   /** 上游跟踪分支名 */
   upstream: string | null;
+  /** 已配置上游但本地跟踪引用缺失（未输出 # branch.ab，如空远端首次提交或已被 prune） */
+  upstreamGone: boolean;
   /** 领先上游提交数 */
   ahead: number;
   /** 落后上游提交数 */
@@ -87,6 +89,7 @@ export function parsePorcelainV2(raw: string): ParsedGitStatus {
     branch: null,
     head: null,
     upstream: null,
+    upstreamGone: false,
     ahead: 0,
     behind: 0,
     conflicts: [],
@@ -94,6 +97,7 @@ export function parsePorcelainV2(raw: string): ParsedGitStatus {
     changes: [],
   };
 
+  let sawBranchAb = false;
   const entries = raw.split("\0");
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i];
@@ -110,6 +114,7 @@ export function parsePorcelainV2(raw: string): ParsedGitStatus {
       } else if (header === "branch.upstream") {
         result.upstream = value || null;
       } else if (header === "branch.ab") {
+        sawBranchAb = true;
         result.ahead = Math.max(0, Number(parts[2]) || 0);
         result.behind = Math.max(0, -(Number(parts[3]) || 0));
       }
@@ -181,6 +186,7 @@ export function parsePorcelainV2(raw: string): ParsedGitStatus {
     }
   }
 
+  result.upstreamGone = result.upstream !== null && !sawBranchAb;
   return result;
 }
 
@@ -310,27 +316,32 @@ export async function detectGitOperation(
 }
 
 /**
+ * 无并发槽位包装的仓库状态读取内部实现（供 readRepoStatus 与 readDisplayRepoStatus 复用，避免嵌套占槽死锁）
+ */
+async function readRepoStatusUnlocked(repoRoot: string, gitDir: string): Promise<RepoStatusResult> {
+  const [{ out, incomplete }, opState] = await Promise.all([
+    streamPorcelainV2(
+      repoRoot,
+      ["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=normal"],
+      STATUS_ENTRY_LIMIT,
+      STATUS_TIMEOUT_MS,
+    ),
+    detectGitOperation(repoRoot, gitDir),
+  ]);
+  const parsed = parsePorcelainV2(out);
+  return {
+    ...parsed,
+    operation: opState.operation,
+    rebaseMessage: opState.rebaseMessage,
+    incomplete,
+  };
+}
+
+/**
  * 读取单个仓库完整状态（默认使用 --untracked-files=normal，受全局 3 并发限制）
  */
 export async function readRepoStatus(repoRoot: string, gitDir: string): Promise<RepoStatusResult> {
-  return withGlobalStatusSlot(async () => {
-    const [{ out, incomplete }, opState] = await Promise.all([
-      streamPorcelainV2(
-        repoRoot,
-        ["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=normal"],
-        STATUS_ENTRY_LIMIT,
-        STATUS_TIMEOUT_MS,
-      ),
-      detectGitOperation(repoRoot, gitDir),
-    ]);
-    const parsed = parsePorcelainV2(out);
-    return {
-      ...parsed,
-      operation: opState.operation,
-      rebaseMessage: opState.rebaseMessage,
-      incomplete,
-    };
-  });
+  return withGlobalStatusSlot(() => readRepoStatusUnlocked(repoRoot, gitDir));
 }
 
 /**
@@ -359,5 +370,145 @@ export async function expandUntrackedDirectory(
     const parsed = parsePorcelainV2(out);
     const files = parsed.changes.filter((item) => item.status === "?" && !item.isDir);
     return { files, truncated: incomplete };
+  });
+}
+
+/**
+ * 读取仓库已配置的远程仓库名列表（按 git remote 返回顺序去重，失败时保守回退空数组）
+ */
+export async function listRepoRemotes(repoRoot: string): Promise<string[]> {
+  try {
+    const out = await runGit(repoRoot, ["remote"], { accept: [1, 128] });
+    const seen = new Set<string>();
+    const remotes: string[] = [];
+    for (const line of out.split(/\r?\n/)) {
+      const name = line.trim();
+      if (name && !seen.has(name)) {
+        seen.add(name);
+        remotes.push(name);
+      }
+    }
+    return remotes;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * 解析指定本地分支在 Git 配置中记录的上游远程与目标分支信息
+ */
+export interface ConfiguredUpstreamInfo {
+  /** 远程仓库名（如 origin） */
+  remote: string;
+  /** 远程目标分支名（不含 refs/heads/；若配置了非 refs/heads/ 的特殊引用则为 null） */
+  branch: string | null;
+  /** 原始配置引用值（用于非标准引用报错提示） */
+  rawMergeRef: string;
+}
+
+/**
+ * 解析指定本地分支在 Git 配置中记录的上游远程与目标分支名
+ * 优先走 for-each-ref，若因受限 fetch refspec 导致 upstream 原子为空，再兜底读取 branch.<name>.remote / merge 原始配置，防止异名上游被静默改绑
+ */
+export async function resolveConfiguredUpstream(
+  repoRoot: string,
+  branch: string,
+): Promise<ConfiguredUpstreamInfo | null> {
+  try {
+    const raw = (
+      await runGit(
+        repoRoot,
+        ["for-each-ref", "--format=%(upstream:remotename)%00%(upstream:remoteref)", `refs/heads/${branch}`],
+        { accept: [1] },
+      )
+    ).trim();
+    const [remote, fullRef] = raw.split("\0");
+    if (remote && fullRef) {
+      const targetBranch = fullRef.startsWith("refs/heads/")
+        ? fullRef.slice("refs/heads/".length)
+        : fullRef.startsWith("refs/")
+          ? null
+          : fullRef;
+      return {
+        remote,
+        branch: targetBranch,
+        rawMergeRef: fullRef,
+      };
+    }
+
+    // 受限 fetch refspec（如单分支克隆或仅映射部分分支）下 for-each-ref 的 upstream 原子为空，补查原始 git config
+    const [cfgRemote, cfgMerge] = await Promise.all([
+      runGit(repoRoot, ["config", "--get", "--", `branch.${branch}.remote`], { accept: [1] }),
+      runGit(repoRoot, ["config", "--get", "--", `branch.${branch}.merge`], { accept: [1] }),
+    ]);
+    const trimmedRemote = cfgRemote.trim();
+    const trimmedMerge = cfgMerge.trim();
+    if (!trimmedRemote || !trimmedMerge) {
+      return null;
+    }
+    const targetBranch = trimmedMerge.startsWith("refs/heads/")
+      ? trimmedMerge.slice("refs/heads/".length)
+      : trimmedMerge.startsWith("refs/")
+        ? null
+        : trimmedMerge;
+    return {
+      remote: trimmedRemote,
+      branch: targetBranch,
+      rawMergeRef: trimmedMerge,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 仓库展示态完整读取结果（在单一全局并发槽内执行，避免多仓强刷引发 git remote 子进程风暴）
+ */
+export interface DisplayRepoStatusBundle {
+  /** 仓库工作树与分支状态 */
+  status: RepoStatusResult;
+  /** 仓库已配置的远程仓库名列表 */
+  remotes: string[];
+  /** 上游跟踪引用缺失或受限 refspec 隐蔽绑定时解析出的原目标远端与分支 */
+  upstreamTarget: {
+    /** 原配置远程仓库名 */
+    remote: string;
+    /** 原配置远程分支名 */
+    branch: string;
+  } | null;
+}
+
+/**
+ * 在全局并发限制内读取单个仓库的展示态完整信息（git status + git remote + 必要的上游配置补查）
+ */
+export async function readDisplayRepoStatus(
+  repoRoot: string,
+  gitDir: string,
+): Promise<DisplayRepoStatusBundle> {
+  return withGlobalStatusSlot(async () => {
+    const [status, remotes] = await Promise.all([
+      readRepoStatusUnlocked(repoRoot, gitDir),
+      listRepoRemotes(repoRoot),
+    ]);
+
+    let upstreamTarget: { remote: string; branch: string } | null = null;
+    // 仅在跟踪引用缺失或未解析出 upstream 时补查原始配置（正常健康上游零额外子进程）
+    if (status.branch && (status.upstreamGone || status.upstream === null)) {
+      const configured = await resolveConfiguredUpstream(repoRoot, status.branch);
+      if (configured) {
+        if (configured.branch) {
+          upstreamTarget = { remote: configured.remote, branch: configured.branch };
+          // 受限 fetch refspec 下 git status 不输出 branch.upstream，标记为 upstreamGone 保留真实原目标
+          if (status.upstream === null) {
+            status.upstreamGone = true;
+          }
+        } else {
+          // 存在非 refs/heads/ 的特殊上游配置（如 refs/pull/*）：标记为 upstreamGone 且不给可自动发布目标，防止静默改绑
+          status.upstreamGone = true;
+        }
+      }
+    }
+
+    return { status, remotes, upstreamTarget };
   });
 }

@@ -20,6 +20,15 @@ import {
   unstageRpc,
 } from "../../shared/contracts";
 import { resolveFileIcon, resolveFolderIcon } from "../../shared/fileIcons";
+import {
+  canCommitAndPush,
+  canPublishBranch,
+  hasPendingSync,
+  hasTrackingUpstream,
+  resolveCommitTriggerStrategy,
+  resolvePrimaryRepoAction,
+  resolvePublishTarget,
+} from "../git/actionButton";
 import { getBaseName, getDirName, sortFileChangesForList } from "../git/fileTree";
 import { DOUBLE_CLICK_THRESHOLD_MS } from "../tabPreview";
 import type { UiTypographyConfig } from "../hooks/useAppearanceConfig";
@@ -37,6 +46,7 @@ import {
 } from "../web";
 import { CompactIconButton } from "./CodeText";
 import type { ConfirmDialogState } from "./ConfirmModal";
+import type { RemotePickerDialogState, SmartCommitDialogState } from "./GitActionModal";
 
 /**
  * 来自顶栏的一键展开/收起指令
@@ -84,10 +94,24 @@ export interface RepoSectionProps {
   onOpenPreview: (repo: RepoSnapshot, file: FileChange, pinned: boolean) => void;
   /** 打开源文件目标方式（paseo=Paseo 内置文件面板，vscode=本机 VS Code） */
   openFileTarget: OpenFileTarget;
+  /** 是否开启智能提交（关闭时无暂存更改优先展示发布/同步按钮，并在兜底提交时弹窗确认） */
+  enableSmartCommit: boolean;
+  /** 保存开启智能提交设置的回调 */
+  onEnableSmartCommit: () => Promise<{ ok: boolean; error?: string }>;
   /** 在 Paseo 内置查看器打开源文件回调 */
   onOpenInPaseo: (repo: RepoSnapshot, file: FileChange) => void;
   /** 唤起二次确认弹窗回调 */
   onRequestConfirm: (dialog: ConfirmDialogState) => void;
+  /** 唤起 Smart Commit 确认弹窗回调 */
+  onRequestSmartCommit: (dialog: SmartCommitDialogState) => void;
+  /** 唤起多远程仓库选择弹窗回调 */
+  onRequestRemotePicker: (dialog: RemotePickerDialogState) => void;
+  /** 仓库提交成功后在触发刷新前登记临时保留态的回调 */
+  onCommitted: (repo: RepoSnapshot) => void;
+  /** 远程推送/同步/发布成功后的回调（用于在新快照确认无待处理状态后清理临时保留态） */
+  onRemoteSynced: (repoId: string) => void;
+  /** 远程任务运行态变化回调（用于在任务执行期间保护仓库不被多仓筛选卸载而丢失轮询） */
+  onSyncActiveChange: (repoId: string, active: boolean) => void;
 }
 
 /**
@@ -543,8 +567,15 @@ export function RepoSection({
   onOpenDiff,
   onOpenPreview,
   openFileTarget,
+  enableSmartCommit,
+  onEnableSmartCommit,
   onOpenInPaseo,
   onRequestConfirm,
+  onRequestSmartCommit,
+  onRequestRemotePicker,
+  onCommitted,
+  onRemoteSynced,
+  onSyncActiveChange,
 }: RepoSectionProps) {
   const stage = useRpc(stageRpc);
   const unstage = useRpc(unstageRpc);
@@ -569,7 +600,7 @@ export function RepoSection({
   const [inputContentHeight, setInputContentHeight] = useState(30);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [syncState, setSyncState] = useState<{
-    action: "fetch" | "pull" | "push" | "sync";
+    action: "fetch" | "pull" | "push" | "sync" | "publish";
     detail: SyncPhaseDetail | null;
     fallbackText: string | null;
     starting?: boolean;
@@ -600,11 +631,12 @@ export function RepoSection({
     unmountedRef.current = false;
     return () => {
       unmountedRef.current = true;
+      onSyncActiveChange(repo.repoId, false);
       if (syncTimerRef.current) {
         clearTimeout(syncTimerRef.current);
       }
     };
-  }, []);
+  }, [onSyncActiveChange, repo.repoId]);
 
   // Rebase 态预填提交信息
   useEffect(() => {
@@ -849,11 +881,41 @@ export function RepoSection({
     }
   };
 
-  // 提交（支持普通提交、Amend、Commit All、Commit & Push 与继续 Rebase）
+  /**
+   * 提交成功后紧接着执行的推送或发布计划（在提交前解析完毕，避免依赖提交前旧快照闭包）
+   */
+  type PostCommitPushPlan =
+    | {
+        /** 已有有效上游，直接 push */
+        action: "push";
+        /** 期望分支名 */
+        expectedBranch?: string;
+      }
+    | {
+        /** 无上游或上游引用缺失，执行 publish（push -u） */
+        action: "publish";
+        /** 目标远程仓库名 */
+        remote?: string;
+        /** 期望分支名 */
+        expectedBranch?: string;
+        /** 目标远程分支名 */
+        targetBranch?: string;
+      };
+
+  /**
+   * 提交变更（支持普通提交、Amend、Commit All、Commit & Push 与继续 Rebase；校验分支与暂存态一致防弹窗期间并发变动）
+   */
   const handleCommit = async (options: {
+    /** 是否自动暂存全部普通变更 */
     stageAll: boolean;
+    /** 仅在暂存区为空时才执行自动暂存（用于 Smart Commit 路径，防止确认期间并发手动暂存导致误暂存） */
+    stageAllIfEmptyOnly?: boolean;
+    /** 是否修补上一次提交 */
     amend?: boolean;
-    pushAfter?: boolean;
+    /** 期望提交的本地分支（默认取当前快照分支，弹窗期间被切分支时中止提交并保留消息） */
+    expectedBranch?: string | null;
+    /** 提交成功后紧接着执行的推送/发布计划 */
+    pushPlan?: PostCommitPushPlan;
   }) => {
     setCommitMenuOpen(false);
     setBusyAction("commit");
@@ -864,6 +926,8 @@ export function RepoSection({
         message: commitMessage,
         amend: options.amend === true,
         stageAll: options.stageAll,
+        ...(options.stageAllIfEmptyOnly ? { stageAllIfEmptyOnly: true } : {}),
+        expectedBranch: options.expectedBranch !== undefined ? options.expectedBranch : repo.branch,
       });
       if (res.ok) {
         setCommitMessage("");
@@ -876,12 +940,19 @@ export function RepoSection({
               : t("repo.commitSuccess"),
           { variant: "success" },
         );
+        // 在触发列表刷新前登记临时保留态，防止多仓模式下新建分支或清空改动后仓库瞬间被隐藏/折叠
+        onCommitted(repo);
         onMutated();
-        if (options.pushAfter && repo.upstream) {
-          void handleSyncAction("push");
+        if (options.pushPlan) {
+          void handleSyncAction(options.pushPlan.action, {
+            remote: options.pushPlan.action === "publish" ? options.pushPlan.remote : undefined,
+            expectedBranch: options.pushPlan.expectedBranch,
+            targetBranch: options.pushPlan.action === "publish" ? options.pushPlan.targetBranch : undefined,
+          });
         }
       } else {
         let localizedErr = res.error;
+        let shouldRefresh = res.stagedApplied;
         if (res.errorCode === "conflicts") {
           localizedErr = t("repo.commitErrConflicts", { count: res.errorCount ?? 1 });
         } else if (res.errorCode === "no_commits_amend") {
@@ -892,9 +963,17 @@ export function RepoSection({
           localizedErr = t("repo.commitErrNoStaged");
         } else if (res.errorCode === "missing_identity") {
           localizedErr = t("repo.commitErrMissingIdentity");
+        } else if (res.errorCode === "branch_changed") {
+          localizedErr = t("repo.commitErrBranchChanged");
+          shouldRefresh = true;
+        } else if (res.errorCode === "staged_changed") {
+          localizedErr = t("repo.commitErrStagedChanged");
+          shouldRefresh = true;
+        }
+        if (shouldRefresh) {
+          onMutated();
         }
         if (res.stagedApplied) {
-          onMutated();
           toast.error(t("repo.commitStagedThenFailed", { error: localizedErr ?? t("common.unknownError") }));
         } else {
           toast.error(localizedErr ?? t("repo.commitFailed"));
@@ -903,6 +982,7 @@ export function RepoSection({
     } catch (err) {
       toast.error(t("repo.commitException", { error: err instanceof Error ? err.message : String(err) }));
     } finally {
+      // 若已启动提交后推送，handleSyncAction 已同步写入 syncState，释放 busyAction 时 isBusy 仍持续为 true
       setBusyAction(null);
     }
   };
@@ -926,6 +1006,8 @@ export function RepoSection({
           return t("repo.syncPhasePulling", { remote, branch });
         case "pushing":
           return t("repo.syncPhasePushing", { remote, branch });
+        case "publishing":
+          return t("repo.syncPhasePublishing", { remote, branch });
         case "sync_pulling":
           return t("repo.syncPhaseSyncPulling", { remote, branch });
         case "sync_pushing":
@@ -941,30 +1023,55 @@ export function RepoSection({
     return syncState.fallbackText ?? t("repo.syncRunning", { action: syncState.action });
   }, [syncState, t]);
 
-  // 发起异步远程同步（Fetch / Pull / Push / Sync）并轮询任务结果，避开 30s RPC 超时
-  const handleSyncAction = async (action: "fetch" | "pull" | "push" | "sync") => {
-    const requestId = `${repo.repoId}:${action}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
+  /**
+   * 发起异步远程同步（Fetch / Pull / Push / Sync / Publish）并轮询任务结果，期间向面板层登记活跃态防筛选卸载
+   */
+  const handleSyncAction = async (
+    action: "fetch" | "pull" | "push" | "sync" | "publish",
+    extra: {
+      /** 发布分支时指定的目标远程仓库名 */
+      remote?: string;
+      /** 期望操作的本地分支名 */
+      expectedBranch?: string;
+      /** 期望推送的目标远程分支名 */
+      targetBranch?: string;
+    } = {},
+  ) => {
+    const requestId = `${repo.repoId}:${action}:${extra.remote ?? ""}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
+    onSyncActiveChange(repo.repoId, true);
     setSyncState({ action, detail: null, fallbackText: null, starting: true });
+    const shouldNotifyRemoteSynced = action === "push" || action === "sync" || action === "publish";
     try {
       const started = await syncStart({
         workspaceId,
         repoId: repo.repoId,
         action,
+        ...(extra.remote ? { remote: extra.remote } : {}),
+        ...(extra.expectedBranch ? { expectedBranch: extra.expectedBranch } : {}),
+        ...(extra.targetBranch ? { targetBranch: extra.targetBranch } : {}),
         requestId,
       });
       if (started.status === "failed") {
+        onSyncActiveChange(repo.repoId, false);
         setSyncState(null);
         toast.error(started.error ?? tRef.current("repo.syncActionFailed", { action }));
         return;
       }
       if (started.status === "succeeded") {
+        onSyncActiveChange(repo.repoId, false);
         setSyncState(null);
         toast.show(tRef.current("repo.syncDone", { repo: repo.name, action }), { variant: "success" });
+        if (shouldNotifyRemoteSynced) {
+          onRemoteSynced(repo.repoId);
+        }
         onMutated();
         return;
       }
 
       setSyncState({ action, detail: started.phaseDetail ?? null, fallbackText: started.phase });
+      /**
+       * 轮询服务端远程同步任务进度直至终态
+       */
       const pollJob = async (jobId: string) => {
         if (unmountedRef.current) return;
         try {
@@ -974,10 +1081,15 @@ export function RepoSection({
             setSyncState({ action, detail: st.phaseDetail ?? null, fallbackText: st.phase });
             syncTimerRef.current = setTimeout(() => void pollJob(jobId), 800);
           } else if (st.status === "succeeded") {
+            onSyncActiveChange(repo.repoId, false);
             setSyncState(null);
             toast.show(tRef.current("repo.syncDone", { repo: repo.name, action }), { variant: "success" });
+            if (shouldNotifyRemoteSynced) {
+              onRemoteSynced(repo.repoId);
+            }
             onMutated();
           } else {
+            onSyncActiveChange(repo.repoId, false);
             setSyncState(null);
             toast.error(
               tRef.current("repo.syncFailed", {
@@ -990,6 +1102,7 @@ export function RepoSection({
           }
         } catch (pollErr) {
           if (unmountedRef.current) return;
+          onSyncActiveChange(repo.repoId, false);
           setSyncState(null);
           toast.error(
             tRef.current("repo.syncPollFailed", {
@@ -1001,6 +1114,7 @@ export function RepoSection({
 
       syncTimerRef.current = setTimeout(() => void pollJob(started.jobId), 600);
     } catch (err) {
+      onSyncActiveChange(repo.repoId, false);
       setSyncState(null);
       toast.error(
         tRef.current("repo.syncStartFailed", {
@@ -1048,30 +1162,96 @@ export function RepoSection({
   const showRepoActions = !hoverOnlyActions || repoHeaderHovered;
   const branchDisplay = repo.branch ?? (repo.head ? repo.head.slice(0, 7) : t("repo.noCommits"));
   const isBusy = busyAction !== null || syncState !== null;
-  // 对齐 VS Code 主提交按钮行为：无待提交改动且存在远程差额时切换为「同步更改」，否则执行提交（无暂存时智能暂存全部）
-  const showSyncAsPrimary =
-    repo.operation !== "rebase" &&
-    totalDirtyCount === 0 &&
-    Boolean(repo.upstream) &&
-    (repo.ahead > 0 || repo.behind > 0);
-  const smartStageAllOnPrimary = repo.staged.length === 0 && resolvedChanges.length > 0;
-  const syncCountHint = `${repo.behind > 0 ? `${repo.behind}↓ ` : ""}${repo.ahead > 0 ? `${repo.ahead}↑` : ""}`.trim();
-  const primaryButtonIcon =
-    repo.operation === "rebase" ? "Play" : showSyncAsPrimary ? "RefreshCw" : "Check";
-  const primaryButtonLabel =
-    repo.operation === "rebase"
-      ? t("repo.continueRebase")
-      : showSyncAsPrimary
-        ? syncCountHint
-          ? t("repo.syncChangesWithHint", { hint: syncCountHint })
-          : t("repo.syncChanges")
-        : t("repo.commit");
+  /** 是否存在有效上游跟踪分支 */
+  const trackingUpstream = hasTrackingUpstream(repo);
+  /** 当前分支是否可立即发布 */
+  const publishable = canPublishBranch(repo);
+  /** 当前分支是否存在待同步提交差额 */
+  const pendingSync = hasPendingSync(repo);
+  /** 解析后的发布分支目标 */
+  const publishTarget = useMemo(() => resolvePublishTarget(repo), [repo]);
+  /** 推导后的主按钮动作状态 */
+  const primaryAction = useMemo(
+    () => resolvePrimaryRepoAction(repo, resolvedChanges.length, enableSmartCommit),
+    [enableSmartCommit, repo, resolvedChanges.length],
+  );
+  /** 「提交并推送」菜单项是否可用 */
+  const commitAndPushEnabled = canCommitAndPush(repo, resolvedChanges.length);
+  /** 当前仓库是否至少配置了一个远程仓库 */
+  const hasAnyRemote = repo.remotes.length > 0;
+
+  /** 主按钮图标名称 */
+  let primaryButtonIcon = "Check";
+  if (primaryAction.kind === "continue-rebase") {
+    primaryButtonIcon = "Play";
+  } else if (primaryAction.kind === "publish") {
+    primaryButtonIcon = "CloudUpload";
+  } else if (primaryAction.kind === "sync") {
+    primaryButtonIcon = "RefreshCw";
+  }
+
+  /** 主按钮展示文案 */
+  let primaryButtonLabel = t("repo.commit");
+  if (primaryAction.kind === "continue-rebase") {
+    primaryButtonLabel = t("repo.continueRebase");
+  } else if (primaryAction.kind === "publish") {
+    if (primaryAction.publishTarget?.isRenamedUpstream && primaryAction.publishTarget.remote) {
+      primaryButtonLabel = t("repo.publishBranchTo", {
+        target: `${primaryAction.publishTarget.remote}/${primaryAction.publishTarget.targetBranch}`,
+      });
+    } else {
+      primaryButtonLabel = t("repo.publishBranch");
+    }
+  } else if (primaryAction.kind === "sync") {
+    primaryButtonLabel = primaryAction.syncCountHint
+      ? t("repo.syncChangesWithHint", { hint: primaryAction.syncCountHint })
+      : t("repo.syncChanges");
+  }
+
+  /** 发布分支悬浮提示文案 */
+  const publishTooltip =
+    publishTarget?.remote && repo.branch
+      ? t("repo.publishBranchToTip", {
+          branch: repo.branch,
+          target: `${publishTarget.remote}/${publishTarget.targetBranch}`,
+        })
+      : t("repo.publishBranchChooseTip", { branch: repo.branch ?? "" });
+
+  /** 仓库头部 Pull 按钮悬浮提示 */
+  let pullButtonTitle = t("repo.noUpstreamPullTip");
+  if (trackingUpstream) {
+    pullButtonTitle = t("repo.pullTip");
+  } else if (repo.upstreamGone) {
+    pullButtonTitle = t("repo.upstreamGonePullTip");
+  }
+
+  /** 仓库头部 Push/发布按钮悬浮提示 */
+  let pushButtonTitle = t("repo.noRemoteTip");
+  if (trackingUpstream) {
+    pushButtonTitle = t("repo.pushTip");
+  } else if (publishable) {
+    pushButtonTitle = publishTooltip;
+  } else if (hasAnyRemote) {
+    pushButtonTitle = t("repo.noUpstreamPushTip");
+  }
+
+  /** 仓库头部 Sync 按钮悬浮提示 */
+  let syncButtonTitle = t("repo.noUpstreamSyncTip");
+  if (trackingUpstream) {
+    syncButtonTitle = t("repo.syncTip");
+  } else if (repo.upstreamGone) {
+    syncButtonTitle = t("repo.upstreamGoneSyncTip");
+  }
+
+  /** 主按钮悬浮提示文案 */
   let primaryButtonTitle: string;
-  if (repo.operation === "rebase") {
+  if (primaryAction.kind === "continue-rebase") {
     primaryButtonTitle = t("repo.continueRebaseTip");
-  } else if (showSyncAsPrimary) {
+  } else if (primaryAction.kind === "publish") {
+    primaryButtonTitle = publishTooltip;
+  } else if (primaryAction.kind === "sync") {
     primaryButtonTitle = t("repo.syncTip");
-  } else if (smartStageAllOnPrimary) {
+  } else if (primaryAction.stageAll) {
     primaryButtonTitle = submitShortcut
       ? t("repo.stageAllAndCommitTip", { shortcut: submitShortcut })
       : t("repo.stageAllAndCommitTipPlain");
@@ -1081,14 +1261,207 @@ export function RepoSection({
       : t("repo.commitStagedTipPlain");
   }
 
-  const triggerPrimaryAction = () => {
-    if (isBusy) return;
-    if (showSyncAsPrimary) {
-      setCommitMenuOpen(false);
-      void handleSyncAction("sync");
+  /**
+   * 触发 Smart Commit 确认框（关闭智能提交且仅存在未暂存更改时，先校验非空提交信息，确认后按原分支与空暂存区核验提交）
+   */
+  const openSmartCommitFlow = (pushPlan?: PostCommitPushPlan, expectedBranch: string | null = repo.branch) => {
+    if (!commitMessage.trim()) {
+      setBusyAction(null);
+      toast.error(t("repo.commitErrEmptyMessage"));
       return;
     }
-    void handleCommit({ stageAll: smartStageAllOnPrimary });
+    setBusyAction("confirm-smart-commit");
+    onRequestSmartCommit({
+      repoName: repo.name,
+      pushAfter: Boolean(pushPlan),
+      onCancel: () => setBusyAction(null),
+      onCommitOnce: () => {
+        void handleCommit({
+          stageAll: true,
+          stageAllIfEmptyOnly: true,
+          expectedBranch,
+          pushPlan,
+        });
+      },
+      onAlwaysCommit: () => {
+        void (async () => {
+          const saved = await onEnableSmartCommit();
+          if (saved.ok) {
+            toast.show(t("repo.smartCommitEnabledToast"), { variant: "success" });
+          } else {
+            toast.show(
+              t("repo.smartCommitSaveFailedToast", {
+                error: saved.error ?? t("common.unknownError"),
+              }),
+              { variant: "warning" },
+            );
+          }
+          await handleCommit({
+            stageAll: true,
+            stageAllIfEmptyOnly: true,
+            expectedBranch,
+            pushPlan,
+          });
+        })();
+      },
+    });
+  };
+
+  /**
+   * 触发发布分支流程（单 remote 或已绑定上游引用缺失直接推，多 remote 弹窗选择后推送）
+   */
+  const triggerPublishAction = () => {
+    if (isBusy || !publishable || !publishTarget || !repo.branch) return;
+    setCommitMenuOpen(false);
+    /** 弹窗打开瞬间锁定的本地分支名（供服务端写锁内二次核验防切分支误推） */
+    const snapshotBranch = repo.branch;
+    if (publishTarget.needsRemotePicker) {
+      setBusyAction("pick-remote");
+      onRequestRemotePicker({
+        repoName: repo.name,
+        branch: snapshotBranch,
+        remotes: repo.remotes,
+        forCommitAndPush: false,
+        onCancel: () => setBusyAction(null),
+        onSelect: (selectedRemote) => {
+          void handleSyncAction("publish", {
+            remote: selectedRemote,
+            expectedBranch: snapshotBranch,
+            targetBranch: publishTarget.targetBranch,
+          });
+          setBusyAction(null);
+        },
+      });
+      return;
+    }
+    void handleSyncAction("publish", {
+      remote: publishTarget.remote ?? undefined,
+      expectedBranch: snapshotBranch,
+      targetBranch: publishTarget.targetBranch,
+    });
+  };
+
+  /**
+   * 输入框快捷键（Cmd/Ctrl+Enter）固定走提交流程，绝不误触发远程同步或发布分支
+   */
+  const triggerCommitShortcut = () => {
+    if (isBusy) return;
+    setCommitMenuOpen(false);
+    /** 当前仓库快照下推导出的快捷提交策略 */
+    const strategy = resolveCommitTriggerStrategy(repo, resolvedChanges.length, enableSmartCommit);
+    if (strategy.mode === "continue-rebase") {
+      void handleCommit({ stageAll: false, expectedBranch: repo.branch });
+      return;
+    }
+    if (strategy.mode === "confirm-smart-commit") {
+      openSmartCommitFlow(undefined, repo.branch);
+      return;
+    }
+    void handleCommit({
+      stageAll: strategy.stageAll,
+      stageAllIfEmptyOnly: strategy.stageAll,
+      expectedBranch: repo.branch,
+    });
+  };
+
+  /**
+   * 触发「提交并推送」（支持尚无 HEAD 的初始提交；多 remote 在提交前先选定远端并锁定分支核验，取消即不提交）
+   */
+  const triggerCommitAndPush = () => {
+    if (isBusy || !commitAndPushEnabled || !repo.branch) return;
+    setCommitMenuOpen(false);
+    if (repo.conflicts.length > 0) {
+      toast.error(t("repo.commitErrConflicts", { count: repo.conflicts.length }));
+      return;
+    }
+    if (!commitMessage.trim()) {
+      toast.error(t("repo.commitErrEmptyMessage"));
+      return;
+    }
+
+    /** 操作发起瞬间锁定的本地分支名（提交与推送双阶段写锁内核验） */
+    const snapshotBranch = repo.branch;
+    /** 按确定好的远程推送计划执行提交或弹出 Smart Commit 确认框 */
+    const runWithPlan = (pushPlan: PostCommitPushPlan) => {
+      /** 依据当前暂存态与智能提交开关推导出的提交策略 */
+      const strategy = resolveCommitTriggerStrategy(repo, resolvedChanges.length, enableSmartCommit);
+      if (strategy.mode === "confirm-smart-commit") {
+        openSmartCommitFlow(pushPlan, snapshotBranch);
+        return;
+      }
+      if (strategy.mode === "commit") {
+        void handleCommit({
+          stageAll: strategy.stageAll,
+          stageAllIfEmptyOnly: strategy.stageAll,
+          expectedBranch: snapshotBranch,
+          pushPlan,
+        });
+      }
+    };
+
+    if (trackingUpstream) {
+      runWithPlan({ action: "push", expectedBranch: snapshotBranch });
+      return;
+    }
+
+    const target = resolvePublishTarget(repo);
+    if (!target) return;
+
+    if (target.needsRemotePicker) {
+      setBusyAction("pick-remote");
+      onRequestRemotePicker({
+        repoName: repo.name,
+        branch: snapshotBranch,
+        remotes: repo.remotes,
+        forCommitAndPush: true,
+        onCancel: () => setBusyAction(null),
+        onSelect: (selectedRemote) => {
+          runWithPlan({
+            action: "publish",
+            remote: selectedRemote,
+            expectedBranch: snapshotBranch,
+            targetBranch: target.targetBranch,
+          });
+        },
+      });
+      return;
+    }
+
+    runWithPlan({
+      action: "publish",
+      remote: target.remote ?? undefined,
+      expectedBranch: snapshotBranch,
+      targetBranch: target.targetBranch,
+    });
+  };
+
+  /**
+   * 主操作按钮点击处理（严格执行推导出的主按钮动作）
+   */
+  const triggerPrimaryAction = () => {
+    if (isBusy) return;
+    setCommitMenuOpen(false);
+    if (primaryAction.kind === "continue-rebase") {
+      void handleCommit({ stageAll: false, expectedBranch: repo.branch });
+      return;
+    }
+    if (primaryAction.kind === "publish") {
+      triggerPublishAction();
+      return;
+    }
+    if (primaryAction.kind === "sync") {
+      void handleSyncAction("sync", { expectedBranch: repo.branch ?? undefined });
+      return;
+    }
+    if (primaryAction.needsSmartCommitConfirm) {
+      openSmartCommitFlow(undefined, repo.branch);
+      return;
+    }
+    void handleCommit({
+      stageAll: primaryAction.stageAll,
+      stageAllIfEmptyOnly: primaryAction.stageAll,
+      expectedBranch: repo.branch,
+    });
   };
 
   // 计算自适应单行起跳的输入框高度（空文本时严格保持 30px 单行高度，多行时自动伸展至最高 116px）
@@ -1198,70 +1571,112 @@ export function RepoSection({
           marginBottom: expanded ? 8 : 0,
         }}
       >
-        <View
-          {...webTooltipProps(
-            isMultiRepo
-              ? expanded
-                ? t("repo.collapseRepoTip")
-                : t("repo.expandRepoTip")
-              : `${repo.name} (${branchDisplay})`,
-            tooltipColors,
-          )}
-          style={{ flex: 1, minWidth: 0, marginRight: 6 }}
-        >
-          <Pressable
-            onPress={isMultiRepo ? onToggleExpand : undefined}
-            style={[
-              { flexDirection: "row", alignItems: "center", flex: 1, minWidth: 0 },
-              webCursor(isMultiRepo ? "pointer" : "default"),
-            ]}
+        {/* 左侧：折叠切换与同步/发布徽章拆为同级点击区，避免点击同步徽章误折叠仓库 */}
+        <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", marginRight: 6 }}>
+          <View
+            {...webTooltipProps(
+              isMultiRepo
+                ? expanded
+                  ? t("repo.collapseRepoTip")
+                  : t("repo.expandRepoTip")
+                : `${repo.name} (${branchDisplay})`,
+              tooltipColors,
+            )}
+            style={{ flexShrink: 1, minWidth: 0 }}
           >
-            {isMultiRepo ? (
-              <View style={{ marginRight: 4, flexShrink: 0 }}>
-                <Icon
-                  name={expanded ? "ChevronDown" : "ChevronRight"}
-                  size={ui.iconMd}
-                  color={c.foregroundMuted}
-                />
+            <Pressable
+              onPress={isMultiRepo ? onToggleExpand : undefined}
+              style={[
+                { flexDirection: "row", alignItems: "center", minWidth: 0 },
+                webCursor(isMultiRepo ? "pointer" : "default"),
+              ]}
+            >
+              {isMultiRepo ? (
+                <View style={{ marginRight: 4, flexShrink: 0 }}>
+                  <Icon
+                    name={expanded ? "ChevronDown" : "ChevronRight"}
+                    size={ui.iconMd}
+                    color={c.foregroundMuted}
+                  />
+                </View>
+              ) : null}
+              <View style={{ marginRight: 5, flexShrink: 0 }}>
+                <Icon name="GitBranch" size={ui.iconMd} color={diffPalette.branchIconColor} />
               </View>
-            ) : null}
-            <View style={{ marginRight: 5, flexShrink: 0 }}>
-              <Icon name="GitBranch" size={ui.iconMd} color={diffPalette.branchIconColor} />
-            </View>
-            <Text
-              selectable={false}
-              numberOfLines={1}
-              style={[
-                ui.fontStyle,
-                { color: c.foreground, fontSize: ui.body, fontWeight: "700", marginRight: 6, flexShrink: 1, minWidth: 0 },
-                webNoSelect(),
-              ]}
-            >
-              {repo.name}
-            </Text>
-            <Text
-              selectable={false}
-              numberOfLines={1}
-              style={[
-                ui.fontStyle,
-                { color: c.foregroundMuted, fontSize: ui.meta, flexShrink: 100, minWidth: 0 },
-                webNoSelect(),
-              ]}
-            >
-              {branchDisplay}
-            </Text>
-            {repo.ahead > 0 || repo.behind > 0 ? (
               <Text
+                selectable={false}
+                numberOfLines={1}
                 style={[
                   ui.fontStyle,
-                  { color: diffPalette.syncBadgeColor, fontSize: ui.badge, fontWeight: "600", marginLeft: 6, flexShrink: 0 },
+                  { color: c.foreground, fontSize: ui.body, fontWeight: "700", marginRight: 6, flexShrink: 1, minWidth: 0 },
+                  webNoSelect(),
                 ]}
               >
-                {repo.ahead > 0 ? `↑${repo.ahead}` : ""}
-                {repo.behind > 0 ? `↓${repo.behind}` : ""}
+                {repo.name}
               </Text>
-            ) : null}
-          </Pressable>
+              <Text
+                selectable={false}
+                numberOfLines={1}
+                style={[
+                  ui.fontStyle,
+                  { color: c.foregroundMuted, fontSize: ui.meta, flexShrink: 100, minWidth: 0 },
+                  webNoSelect(),
+                ]}
+              >
+                {branchDisplay}
+              </Text>
+            </Pressable>
+          </View>
+
+          {pendingSync ? (
+            <View {...webTooltipProps(t("repo.syncTip"), tooltipColors)} style={{ marginLeft: 6, flexShrink: 0 }}>
+              <Pressable
+                disabled={isBusy}
+                onPress={() => void handleSyncAction("sync", { expectedBranch: repo.branch ?? undefined })}
+                style={({ pressed }) => [
+                  {
+                    paddingHorizontal: 5,
+                    paddingVertical: 1,
+                    borderRadius: 4,
+                    backgroundColor: pressed ? c.surface2 : "transparent",
+                    opacity: isBusy ? 0.45 : 1,
+                  },
+                  webCursor(isBusy ? "default" : "pointer"),
+                ]}
+              >
+                <Text
+                  selectable={false}
+                  style={[
+                    ui.fontStyle,
+                    { color: diffPalette.syncBadgeColor, fontSize: ui.badge, fontWeight: "600" },
+                    webNoSelect(),
+                  ]}
+                >
+                  {repo.ahead > 0 ? `↑${repo.ahead}` : ""}
+                  {repo.behind > 0 ? `↓${repo.behind}` : ""}
+                </Text>
+              </Pressable>
+            </View>
+          ) : publishable ? (
+            <View {...webTooltipProps(publishTooltip, tooltipColors)} style={{ marginLeft: 4, flexShrink: 0 }}>
+              <Pressable
+                disabled={isBusy}
+                onPress={triggerPublishAction}
+                style={({ pressed }) => [
+                  {
+                    paddingHorizontal: 4,
+                    paddingVertical: 2,
+                    borderRadius: 4,
+                    backgroundColor: pressed ? c.surface2 : "transparent",
+                    opacity: isBusy ? 0.45 : 1,
+                  },
+                  webCursor(isBusy ? "default" : "pointer"),
+                ]}
+              >
+                <Icon name="CloudUpload" size={ui.iconSm} color={diffPalette.syncBadgeColor} />
+              </Pressable>
+            </View>
+          ) : null}
         </View>
 
         {/* 右侧：悬停时显示远程同步按钮组，最右侧固定展示仓库变更总数 */}
@@ -1272,33 +1687,39 @@ export function RepoSection({
                 icon="Download"
                 size={ui.iconMd}
                 theme={theme}
-                disabled={isBusy}
-                title={t("repo.fetchTip")}
+                disabled={isBusy || !hasAnyRemote}
+                title={hasAnyRemote ? t("repo.fetchTip") : t("repo.noRemoteTip")}
                 onPress={() => void handleSyncAction("fetch")}
               />
               <CompactIconButton
                 icon="ArrowDown"
                 size={ui.iconMd}
                 theme={theme}
-                disabled={isBusy || !repo.upstream}
-                title={repo.upstream ? t("repo.pullTip") : t("repo.noUpstreamPullTip")}
-                onPress={() => void handleSyncAction("pull")}
+                disabled={isBusy || !trackingUpstream}
+                title={pullButtonTitle}
+                onPress={() => void handleSyncAction("pull", { expectedBranch: repo.branch ?? undefined })}
               />
               <CompactIconButton
-                icon="ArrowUp"
+                icon={publishable ? "CloudUpload" : "ArrowUp"}
                 size={ui.iconMd}
                 theme={theme}
-                disabled={isBusy || !repo.upstream}
-                title={repo.upstream ? t("repo.pushTip") : t("repo.noUpstreamPushTip")}
-                onPress={() => void handleSyncAction("push")}
+                disabled={isBusy || (!trackingUpstream && !publishable)}
+                title={pushButtonTitle}
+                onPress={() => {
+                  if (trackingUpstream) {
+                    void handleSyncAction("push", { expectedBranch: repo.branch ?? undefined });
+                  } else if (publishable) {
+                    triggerPublishAction();
+                  }
+                }}
               />
               <CompactIconButton
                 icon="RefreshCw"
                 size={ui.iconMd}
                 theme={theme}
-                disabled={isBusy || !repo.upstream}
-                title={repo.upstream ? t("repo.syncTip") : t("repo.noUpstreamSyncTip")}
-                onPress={() => void handleSyncAction("sync")}
+                disabled={isBusy || !trackingUpstream}
+                title={syncButtonTitle}
+                onPress={() => void handleSyncAction("sync", { expectedBranch: repo.branch ?? undefined })}
               />
             </View>
           ) : null}
@@ -1389,7 +1810,7 @@ export function RepoSection({
               }}
               onKeyPress={(ev) => {
                 if (isSubmitShortcutEvent(ev)) {
-                  triggerPrimaryAction();
+                  triggerCommitShortcut();
                 }
               }}
               multiline
@@ -1530,18 +1951,18 @@ export function RepoSection({
                   {
                     key: "all",
                     label: t("repo.menuCommitAll"),
-                    disabled: isBusy || (repo.staged.length === 0 && resolvedChanges.length === 0),
+                    disabled:
+                      isBusy ||
+                      repo.operation === "merge" ||
+                      repo.conflicts.length > 0 ||
+                      (repo.staged.length === 0 && resolvedChanges.length === 0),
                     onPress: () => void handleCommit({ stageAll: true }),
                   },
                   {
                     key: "push",
                     label: t("repo.menuCommitPush"),
-                    disabled:
-                      isBusy ||
-                      !repo.upstream ||
-                      (repo.staged.length === 0 && resolvedChanges.length === 0 && repo.operation !== "merge"),
-                    onPress: () =>
-                      void handleCommit({ stageAll: smartStageAllOnPrimary, pushAfter: true }),
+                    disabled: isBusy || !commitAndPushEnabled,
+                    onPress: () => triggerCommitAndPush(),
                   },
                   {
                     key: "amend",

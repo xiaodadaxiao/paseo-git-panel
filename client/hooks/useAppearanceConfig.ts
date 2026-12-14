@@ -1,5 +1,5 @@
 import { type PluginHostProps, useSettings } from "@getpaseo/plugin/client";
-import { useMemo } from "react";
+import { useCallback, useMemo, useRef } from "react";
 import type { TextStyle } from "react-native";
 import { type OpenFileTarget, type ResolvedSyntaxTheme, resolveSyntaxTheme } from "../../shared/contracts";
 import {
@@ -49,6 +49,15 @@ export interface ResolvedAppearanceConfig {
   syntaxTheme: ResolvedSyntaxTheme;
   /** 打开源文件目标方式（paseo / vscode） */
   openFileTarget: OpenFileTarget;
+  /** 是否启用智能提交（无已暂存更改时主按钮允许直接暂存全部并提交） */
+  enableSmartCommit: boolean;
+  /** 将智能提交设置持久化保存为开启（基于最新 revision 增量保存，避免覆盖其他设置） */
+  saveEnableSmartCommit: () => Promise<{
+    /** 保存是否成功 */
+    ok: boolean;
+    /** 失败时的错误信息 */
+    error?: string;
+  }>;
 }
 
 /**
@@ -84,7 +93,34 @@ export function useAppearanceConfig(
   compact: boolean,
 ): ResolvedAppearanceConfig {
   const settings = useSettings(appearanceSettings);
+  /** 始终指向最新设置对象，确保弹窗回调内按最新 revision 保存而不覆盖其他配置 */
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
   const values = settings.status === "ready" ? settings.values : DEFAULT_APPEARANCE_SETTINGS;
+
+  /**
+   * 增量持久化开启智能提交（基于最新 revision 提交，避免并发修改时覆盖无关字段）
+   */
+  const saveEnableSmartCommit = useCallback(async (): Promise<{ ok: boolean; error?: string }> => {
+    const current = settingsRef.current;
+    if (current.status !== "ready") {
+      return { ok: false, error: "Settings not ready" };
+    }
+    if (current.values.enableSmartCommit) {
+      return { ok: true };
+    }
+    const ok = await current.save(
+      {
+        ...current.values,
+        enableSmartCommit: true,
+      },
+      current.revision,
+    );
+    return {
+      ok,
+      error: ok ? undefined : (settingsRef.current.saveError ?? undefined),
+    };
+  }, []);
 
   return useMemo(() => {
     const baseCode = buildCodeTextStyle(platform, compact);
@@ -131,14 +167,18 @@ export function useAppearanceConfig(
       diffPalette,
       syntaxTheme,
       openFileTarget: values.openFileTarget,
+      enableSmartCommit: values.enableSmartCommit,
+      saveEnableSmartCommit,
     };
   }, [
     compact,
     platform,
+    saveEnableSmartCommit,
     theme,
     values.codeFontFamily,
     values.codeFontSize,
     values.codeLineHeightRatio,
+    values.enableSmartCommit,
     values.openFileTarget,
     values.surfaceTheme,
     values.syntaxTheme,
